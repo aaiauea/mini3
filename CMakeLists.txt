@@ -18,6 +18,7 @@ add_library(m3core STATIC
   src/m3_math.c
   src/m3_scene.c
   src/m3_geometry.c
+  src/m3_texture.c
   src/m3_material.c
   src/m3_light.c
   src/m3_camera.c
@@ -42,6 +43,9 @@ add_executable(cube_native examples/cube_native/main.c)
 target_include_directories(cube_native PRIVATE ${CMAKE_SOURCE_DIR})
 target_link_libraries(cube_native PRIVATE m3software m3core)
 
+add_executable(texture_native examples/texture_native/main.c)
+target_link_libraries(texture_native PRIVATE m3software m3core)
+
 # ---------------------------------------------------------------- tests
 set(M3_TESTS
   test_math
@@ -51,9 +55,11 @@ set(M3_TESTS
   test_frame
   test_mock_backend
   test_software_render
+  test_texture
+  test_texture_render
 )
 
-install(TARGETS cube_native m3core m3mock m3software
+install(TARGETS cube_native texture_native m3core m3mock m3software
         ARCHIVE DESTINATION lib
         RUNTIME DESTINATION bin)
 

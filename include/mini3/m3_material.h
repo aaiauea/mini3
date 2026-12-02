@@ -4,12 +4,13 @@
  * A material is a tiny bundle of "look" parameters. Two modes are supported
  * (flat/faceted and Gouraud vertex-lit). Materials carry no shader source or
  * GPU-specific state -- the backend owns shading; the core only passes the
- * mode + diffuse color through the renderer contract.
+ * mode, diffuse color and borrowed texture through the renderer contract.
  */
 #ifndef M3_MATERIAL_H
 #define M3_MATERIAL_H
 
 #include "mini3/m3_math.h"
+#include "mini3/m3_texture.h"
 
 typedef enum {
     M3_SHADING_FLAT = 0,   /* faceted: per-face normal */
@@ -24,6 +25,12 @@ void         m3_material_destroy(m3_material* material);
 
 m3_vec3          m3_material_diffuse(const m3_material* material);
 m3_shading_mode  m3_material_shading(const m3_material* material);
+
+/* Borrowed reference, initially NULL. No ownership transfer or refcounting.
+ * Keep the texture alive until detached from ALL materials and no draw uses it.
+ * Destroying a material never destroys its texture. NULL detaches. */
+void m3_material_set_texture(m3_material* material, const m3_texture* texture);
+const m3_texture* m3_material_texture(const m3_material* material);
 
 /* Human-readable name (e.g. "flat", "gouraud") — useful for shader selection. */
 const char*      m3_shading_mode_name(m3_shading_mode mode);

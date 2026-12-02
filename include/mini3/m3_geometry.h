@@ -2,8 +2,8 @@
  * m3_geometry.h - Mini3 geometry (meshes)
  *
  * A mesh is a dumb container of vertex data, ownership side: the mesh owns
- * its internal arrays. Meshes carry up to four optional layers
- * (positions, per-vertex normals, per-vertex colors, indices). Backends are
+ * its internal arrays. Meshes carry vertex attribute layers
+ * (positions, per-vertex normals, per-vertex colors, UVs, indices). Backends are
  * handed m3_mesh directly -- the core never knows what a backend will do
  * with it.
  *
@@ -30,9 +30,13 @@ typedef struct {
     const uint32_t* indices;     /* triangle indices; required */
     size_t vertex_count;
     size_t index_count;          /* should be a multiple of 3 */
+    const float* uvs;            /* optional interleaved U,V; 2 per vertex */
 } m3_mesh_desc;
 
-/* Mesh lifecycle. Both may be NULL for no mesh/material. */
+/* Invalid indices, nonfinite attributes, size overflow and allocation failures
+ * are rejected with NULL. UVs may be outside [0,1] for wrapping.
+ * Initialize descriptors with {0} or designated initializers.
+ * Mesh lifecycle. Both may be NULL for no mesh/material. */
 m3_mesh* m3_mesh_create(const m3_mesh_desc* desc);
 void     m3_mesh_destroy(m3_mesh* mesh);
 
@@ -43,6 +47,7 @@ size_t   m3_mesh_triangle_count(const m3_mesh* mesh);
 const m3_vec3*      m3_mesh_positions(const m3_mesh* mesh);
 const m3_vec3*      m3_mesh_normals(const m3_mesh* mesh); /* NULL if none */
 const float*        m3_mesh_colors(const m3_mesh* mesh);  /* NULL if none */
+const float*       m3_mesh_uvs(const m3_mesh* mesh); /* NULL if none */
 const uint32_t*     m3_mesh_indices(const m3_mesh* mesh);
 
 /* ---- built-in primitives ----
@@ -55,7 +60,8 @@ const uint32_t*     m3_mesh_indices(const m3_mesh* mesh);
 m3_mesh* m3_mesh_cube(float side);
 
 /* Sphere with `rings` elevation bands x `segments` radial segments,
- * per-vertex normals, white per-vertex color. */
+ * per-vertex normals, white per-vertex color. Lat-long UVs; each row has
+ * segments+1 vertices, with coincident U=0/U=1 seam endpoints. */
 m3_mesh* m3_mesh_sphere(float radius, uint32_t rings, uint32_t segments);
 
 /* Triangulated flat plane in the XZ plane (centered at origin), `width` x `depth`. */

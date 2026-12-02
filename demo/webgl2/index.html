@@ -120,7 +120,7 @@
 </main>
 
 <script type="module">
-import { WebGL2Backend, makeCubeMesh, SHADING } from '../../backends/webgl2/m3-webgl2-backend.js';
+import { WebGL2Backend, makeCubeMesh, SHADING, TEXTURE_FORMAT } from '../../backends/webgl2/m3-webgl2-backend.js';
 
 /* ---------------- WebGL setup ---------------- */
 const canvas = document.getElementById('gl-canvas');
@@ -272,7 +272,7 @@ function buildFrame(yawDeg, balls, cubeMeshRef, shading) {
   let tris = 0;
   draws.push({
     mesh: cubeMeshRef,
-    material: { diffuse: { x: 0.85, y: 0.55, z: 0.45 } },
+    material: { diffuse: { x: 0.85, y: 0.55, z: 0.45 }, texture: checker },
     model: cubeModel,
   });
   tris += cubeMeshRef.indexCount / 3;
@@ -311,6 +311,12 @@ let frames = 0;
 let fpsAccum = 0, fpsFrames = 0;
 
 const cubeMesh = makeCubeMesh(1.1);
+// Raw RGBA checkerboard; material borrows the backend texture handle.
+const checker = renderer && renderer.createTexture({ width: 2, height: 2,
+  format: TEXTURE_FORMAT.RGBA8, pixels: new Uint8Array([
+    255,255,255,255, 40,80,220,255,
+    40,80,220,255, 255,255,255,255,
+  ]) });
 let shaderFlat = null, shaderGouraud = null;
 
 function resize() {
