@@ -5,6 +5,15 @@
  * the browser's WebGL2. It is intentionally small and readable — the WebGL 2
  * mechanics themselves are the reference for writing other backends.
  *
+ * Context state contract:
+ *   This backend owns the WebGL context state while in use, including during
+ *   resource setup. Calls may overwrite texture/buffer/VAO/program bindings,
+ *   the active texture unit and render state; they do not save/restore shared
+ *   context state. External GL users must restore default pixel-unpack state
+ *   before uploads (UNPACK_ALIGNMENT may differ), and reestablish their own
+ *   state afterward. createTexture temporarily sets/restores UNPACK_ALIGNMENT
+ *   for tightly packed RGB rows; that is not a general state-preservation API.
+ *
  * Design:
  *   - flat shading: fragment-shader face normal via dFdx/dFdy (ES 3.00)
  *   - Gouraud shading: per-vertex lighting in the vertex shader
@@ -17,6 +26,10 @@
  * equivalent — see docs/WEBGL2_DEMO.md.)
  */
 
+export const TEXTURE_FORMAT = Object.freeze({ RGB8: 'rgb8', RGBA8: 'rgba8' });
+export const TEXTURE_FILTER = Object.freeze({ NEAREST: 'nearest', LINEAR: 'linear' });
+export const TEXTURE_WRAP = Object.freeze({ REPEAT: 'repeat', CLAMP: 'clamp' });
+
 export const SHADING = Object.freeze({ FLAT: 'flat', GOURAUD: 'gouraud' });
 
 /* ================================================================== */
@@ -24,20 +37,30 @@ export const SHADING = Object.freeze({ FLAT: 'flat', GOURAUD: 'gouraud' });
 /* ================================================================== */
 
 const FLAT_VERTEX = `#version 300 es
-in vec3 aPos;
-in vec3 aNormal;
+layout(location=3) in vec2 aUV;
+out highp vec2 vUV;
+layout(location=0) in vec3 aPos;
+layout(location=1) in vec3 aNormal;
+layout(location=2) in vec3 aColor;
+out vec3 vVertexColor;
 out vec3 vWorldPos;
 uniform mat4 uModel;
 uniform mat4 uViewProj;
 void main() {
+    vUV = aUV;
     vec4 worldPos = uModel * vec4(aPos, 1.0);
     gl_Position = uViewProj * worldPos;
     vWorldPos = worldPos.xyz;
+    vVertexColor = aColor;
 }`;
 
 const FLAT_FRAGMENT = `#version 300 es
 precision mediump float;
+in highp vec2 vUV;
+uniform sampler2D uTexture;
+uniform bool uTextured;
 in vec3 vWorldPos;
+in vec3 vVertexColor;
 uniform vec3 uDiffuse;
 uniform vec3 uAmbient;
 uniform vec3 uLightDir;
@@ -50,13 +73,15 @@ void main() {
     float d = dot(n, uLightDir);
     vec3 I = uAmbient;
     if (d > 0.0) I += d * uLightColor;
-    outColor = vec4(uDiffuse * I, 1.0);
+    outColor = vec4(uDiffuse * I * (uTextured ? vVertexColor * texture(uTexture, vUV).rgb : vec3(1.0)), 1.0);
 }`;
 
 const GOURAUD_VERTEX = `#version 300 es
-in vec3 aPos;
-in vec3 aNormal;
-in vec3 aColor;
+layout(location=3) in vec2 aUV;
+out highp vec2 vUV;
+layout(location=0) in vec3 aPos;
+layout(location=1) in vec3 aNormal;
+layout(location=2) in vec3 aColor;
 out vec3 vColor;
 uniform mat4 uModel;
 uniform mat4 uViewProj;
@@ -66,6 +91,7 @@ uniform vec3 uAmbient;
 uniform vec3 uLightDir;
 uniform vec3 uLightColor;
 void main() {
+    vUV = aUV;
     gl_Position = uViewProj * uModel * vec4(aPos, 1.0);
     vec3 worldNormal = normalize((uNormalMat * vec4(aNormal, 0.0)).xyz);
     float d = dot(worldNormal, uLightDir);
@@ -76,10 +102,13 @@ void main() {
 
 const GOURAUD_FRAGMENT = `#version 300 es
 precision mediump float;
+in highp vec2 vUV;
+uniform sampler2D uTexture;
+uniform bool uTextured;
 in vec3 vColor;
 out vec4 outColor;
 void main() {
-    outColor = vec4(vColor, 1.0);
+    outColor = vec4(vColor * (uTextured ? texture(uTexture, vUV).rgb : vec3(1.0)), 1.0);
 }`;
 
 /* ================================================================== */
@@ -252,6 +281,7 @@ export class WebGL2Backend {
         this.clearColor = [0.03, 0.03, 0.04, 1.0];
         this._shaders = {};
         this._geometries = new Set();
+        this._textures = new Set();
         this._vaoCounter = 0;
         this._currentProgram = null;
     }
@@ -269,6 +299,17 @@ export class WebGL2Backend {
         if (!mesh || !mesh.positions || !mesh.indices || mesh.vertexCount === 0) return null;
 
         const vertexCount = mesh.vertexCount;
+        if (!Number.isInteger(vertexCount) || vertexCount < 1 ||
+            !Number.isInteger(mesh.indexCount) || mesh.indexCount < 3 || mesh.indexCount % 3 ||
+            mesh.positions.length !== vertexCount * 3 || mesh.indices.length !== mesh.indexCount ||
+            (mesh.normals && mesh.normals.length !== vertexCount * 3) ||
+            (mesh.colors && mesh.colors.length !== vertexCount * 3) ||
+            (mesh.uvs && mesh.uvs.length !== vertexCount * 2)) return null;
+        for (const data of [mesh.positions, mesh.normals, mesh.colors, mesh.uvs]) {
+            if (data && Array.from(data).some(v => !Number.isFinite(v) || !Number.isFinite(Math.fround(v)))) return null;
+        }
+        if (Array.from(mesh.indices).some(i => !Number.isInteger(i) || i < 0 || i >= vertexCount)) return null;
+        const uvs = new Float32Array(mesh.uvs || vertexCount * 2);
         const positions = mesh.positions instanceof Float32Array ? mesh.positions : new Float32Array(mesh.positions);
         let normals;
         if (mesh.normals instanceof Float32Array) normals = mesh.normals;
@@ -292,6 +333,13 @@ export class WebGL2Backend {
         const bufNorm = gl.createBuffer();
         const bufColor = gl.createBuffer();
         const bufIndex = gl.createBuffer();
+        const bufUV = gl.createBuffer();
+        const buffers = [bufPos, bufNorm, bufColor, bufIndex, bufUV];
+        if (!vao || buffers.some(b => !b)) {
+            for (const b of buffers) if (b) gl.deleteBuffer(b);
+            if (vao) gl.deleteVertexArray(vao);
+            return null;
+        }
 
         gl.bindVertexArray(vao);
 
@@ -310,6 +358,11 @@ export class WebGL2Backend {
         gl.enableVertexAttribArray(2);
         gl.vertexAttribPointer(2, 3, gl.FLOAT, false, 0, 0);
 
+        gl.bindBuffer(gl.ARRAY_BUFFER, bufUV);
+        gl.bufferData(gl.ARRAY_BUFFER, uvs, gl.STATIC_DRAW);
+        gl.enableVertexAttribArray(3);
+        gl.vertexAttribPointer(3, 2, gl.FLOAT, false, 0, 0);
+
         /* the element buffer binding is VAO state: upload while the VAO is
            still bound, so the index buffer is recorded on this VAO */
         gl.bindBuffer(gl.ELEMENT_ARRAY_BUFFER, bufIndex);
@@ -319,7 +372,8 @@ export class WebGL2Backend {
 
         const geometry = {
             vao,
-            buffers: [bufPos, bufNorm, bufColor, bufIndex],
+            buffers,
+            hasUVs: !!mesh.uvs,
             vertexCount: mesh.vertexCount,
             indexCount: mesh.indexCount,
             indexType: gl.UNSIGNED_INT,
@@ -334,6 +388,65 @@ export class WebGL2Backend {
         for (const buf of geometry.buffers) gl.deleteBuffer(buf);
         gl.deleteVertexArray(geometry.vao);
         this._geometries.delete(geometry);
+    }
+
+    /* Raw pixel upload, copied synchronously by WebGL. Material references are
+     * borrowed backend handles; detach before destroying. No mipmaps or blending. */
+    createTexture(desc) {
+        const gl = this.gl;
+        if (!desc || !(desc.pixels instanceof Uint8Array) ||
+            !Number.isInteger(desc.width) || !Number.isInteger(desc.height) ||
+            desc.width <= 0 || desc.height <= 0 ||
+            !Object.values(TEXTURE_FORMAT).includes(desc.format)) return null;
+        const channels = desc.format === TEXTURE_FORMAT.RGB8 ? 3 : 4;
+        const bytes = desc.width * desc.height * channels;
+        const max = gl.getParameter(gl.MAX_TEXTURE_SIZE);
+        if (!Number.isSafeInteger(bytes) || bytes !== desc.pixels.length ||
+            desc.width > max || desc.height > max) return null;
+        const handle = gl.createTexture();
+        if (!handle) return null;
+        const texture = { handle, width: desc.width, height: desc.height, format: desc.format,
+            filter: TEXTURE_FILTER.NEAREST, wrap: TEXTURE_WRAP.REPEAT };
+        const alignment = gl.getParameter(gl.UNPACK_ALIGNMENT);
+        gl.bindTexture(gl.TEXTURE_2D, handle);
+        gl.pixelStorei(gl.UNPACK_ALIGNMENT, 1); // RGB rows need not be 4-byte aligned
+        const rgb = channels === 3;
+        gl.texImage2D(gl.TEXTURE_2D, 0, rgb ? gl.RGB8 : gl.RGBA8, desc.width, desc.height,
+            0, rgb ? gl.RGB : gl.RGBA, gl.UNSIGNED_BYTE, desc.pixels);
+        gl.pixelStorei(gl.UNPACK_ALIGNMENT, alignment);
+        this._textures.add(texture);
+        this.setTextureFilter(texture, texture.filter);
+        this.setTextureWrap(texture, texture.wrap);
+        if (gl.getError() !== gl.NO_ERROR) { this.destroyTexture(texture); return null; }
+        return texture;
+    }
+
+    setTextureFilter(texture, filter) {
+        if (!this._textures.has(texture) || !Object.values(TEXTURE_FILTER).includes(filter)) return false;
+        const gl = this.gl;
+        gl.bindTexture(gl.TEXTURE_2D, texture.handle);
+        const f = filter === TEXTURE_FILTER.LINEAR ? gl.LINEAR : gl.NEAREST;
+        gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, f);
+        gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, f);
+        texture.filter = filter;
+        return true;
+    }
+
+    setTextureWrap(texture, wrap) {
+        if (!this._textures.has(texture) || !Object.values(TEXTURE_WRAP).includes(wrap)) return false;
+        const gl = this.gl;
+        gl.bindTexture(gl.TEXTURE_2D, texture.handle);
+        const w = wrap === TEXTURE_WRAP.CLAMP ? gl.CLAMP_TO_EDGE : gl.REPEAT;
+        gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, w);
+        gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, w);
+        texture.wrap = wrap;
+        return true;
+    }
+
+    destroyTexture(texture) {
+        if (!this._textures.delete(texture)) return;
+        this.gl.deleteTexture(texture.handle);
+        texture.handle = null;
     }
 
     /* --- contract: shaders --- */
@@ -353,13 +466,13 @@ export class WebGL2Backend {
         if (!vsObj) return null;
         gl.shaderSource(vsObj, vsSrc);
         gl.compileShader(vsObj);
-        if (!this._isCompiled(vsObj)) { this._logShaderError('VERTEX_SHADER', vsObj, gl); return null; }
+        if (!this._isCompiled(vsObj)) { this._logShaderError('VERTEX_SHADER', vsObj, gl); gl.deleteShader(vsObj); return null; }
 
         const fsObj = gl.createShader(gl.FRAGMENT_SHADER);
         if (!fsObj) { gl.deleteShader(vsObj); return null; }
         gl.shaderSource(fsObj, fsSrc);
         gl.compileShader(fsObj);
-        if (!this._isCompiled(fsObj)) { this._logShaderError('FRAGMENT_SHADER', fsObj, gl); gl.deleteShader(vsObj); return null; }
+        if (!this._isCompiled(fsObj)) { this._logShaderError('FRAGMENT_SHADER', fsObj, gl); gl.deleteShader(fsObj); gl.deleteShader(vsObj); return null; }
 
         const program = gl.createProgram();
         if (!program) { gl.deleteShader(vsObj); gl.deleteShader(fsObj); return null; }
@@ -369,12 +482,14 @@ export class WebGL2Backend {
         gl.deleteShader(vsObj);
         gl.deleteShader(fsObj);
 
-        if (!this._isLinked(program)) { return null; }
+        if (!this._isLinked(program)) { gl.deleteProgram(program); return null; }
 
         const shader = {
             mode,
             program,
             uniforms: {
+                uTexture: gl.getUniformLocation(program, 'uTexture'),
+                uTextured: gl.getUniformLocation(program, 'uTextured'),
                 uModel: gl.getUniformLocation(program, 'uModel'),
                 uViewProj: gl.getUniformLocation(program, 'uViewProj'),
                 uNormalMat: gl.getUniformLocation(program, 'uNormalMat'),
@@ -448,13 +563,20 @@ export class WebGL2Backend {
         const diffuse = draw.material && draw.material.diffuse ? draw.material.diffuse : { x: 1, y: 1, z: 1 };
         gl.uniform3f(u.uDiffuse, diffuse.x ?? diffuse[0] ?? 1, diffuse.y ?? diffuse[1] ?? 1, diffuse.z ?? diffuse[2] ?? 1);
 
+        const texture = draw.material && draw.material.texture;
+        const textured = geometry.hasUVs && this._textures.has(texture);
+        gl.activeTexture(gl.TEXTURE0);
+        gl.bindTexture(gl.TEXTURE_2D, textured ? texture.handle : null);
+        gl.uniform1i(u.uTexture, 0);
+        gl.uniform1i(u.uTextured, textured ? 1 : 0);
+
         const lights = frame.lights;
         const ambient = lights ? lights.ambient : { x: 0.2, y: 0.2, z: 0.25 };
         const ambientVec = this._vec3(ambient);
         gl.uniform3f(u.uAmbient, ambientVec[0], ambientVec[1], ambientVec[2]);
 
         /* directional light: take the first directional light in the frame */
-        let dir = [0.4, 1.0, 0.6], col = [1.0, 0.95, 0.9];
+        let dir = [0.4, 1.0, 0.6], col = lights ? [0, 0, 0] : [1.0, 0.95, 0.9];
         if (lights && lights.directional && lights.directional.length > 0) {
             const d = this._vec3(lights.directional[0].direction);
             const len = Math.hypot(d[0], d[1], d[2]) || 1;
@@ -490,6 +612,7 @@ export class WebGL2Backend {
         for (const geometry of [...this._geometries]) {
             this.destroyGeometry(geometry);
         }
+        for (const texture of [...this._textures]) this.destroyTexture(texture);
         this._currentProgram = null;
     }
 }
@@ -505,6 +628,7 @@ export function makeCubeMesh(halfExtent) {
     const corners = [];
     const normals = [];
     const colors = [];
+    const uvs = [];
     const faces = [
         { n: [1, 0, 0], corners: [[h1, h0, h0], [h1, h1, h0], [h1, h1, h1], [h1, h0, h1]] },
         { n: [-1, 0, 0], corners: [[h0, h0, h1], [h0, h1, h1], [h0, h1, h0], [h0, h0, h0]] },
@@ -514,6 +638,7 @@ export function makeCubeMesh(halfExtent) {
         { n: [0, 0, -1], corners: [[h1, h0, h0], [h0, h0, h0], [h0, h1, h0], [h1, h1, h0]] },
     ];
     for (const face of faces) {
+        uvs.push(0,0, 1,0, 1,1, 0,1);
         for (const c of face.corners) {
             corners.push(c[0], c[1], c[2]);
             normals.push(face.n[0], face.n[1], face.n[2]);
@@ -526,6 +651,7 @@ export function makeCubeMesh(halfExtent) {
         indices.push(base + 0, base + 1, base + 2, base + 0, base + 2, base + 3);
     }
     return {
+        uvs,
         positions: corners,
         normals,
         colors,

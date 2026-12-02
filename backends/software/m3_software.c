@@ -29,6 +29,7 @@ typedef struct {
     m3_vec3* positions;   /* local space */
     m3_vec3* normals;     /* local space, or NULL if none */
     float* colors;        /* 3 per vertex, or NULL if none */
+    float* uvs;
     uint32_t* indices;
 } sw_geometry;
 
@@ -65,6 +66,7 @@ static sw_geometry* sw_geometry_create(const m3_mesh* mesh) {
     g->indices = malloc(sizeof(uint32_t) * ic);
     g->normals = NULL;
     g->colors = NULL;
+    g->uvs = NULL;
     if (!g->positions || !g->indices) { free(g->positions); free(g->indices); free(g->normals); free(g->colors); free(g); return NULL; }
     memcpy(g->positions, m3_mesh_positions(mesh), sizeof(m3_vec3) * vc);
     memcpy(g->indices, m3_mesh_indices(mesh), sizeof(uint32_t) * ic);
@@ -80,6 +82,15 @@ static sw_geometry* sw_geometry_create(const m3_mesh* mesh) {
         if (!g->colors) { free(g->positions); free(g->normals); free(g->indices); free(g); return NULL; }
         memcpy(g->colors, colors, sizeof(float) * 3 * vc);
     }
+    const float* uvs = m3_mesh_uvs(mesh);
+    if (uvs) {
+        g->uvs = malloc(sizeof(float) * 2 * vc);
+        if (!g->uvs) {
+            free(g->positions); free(g->normals); free(g->colors);
+            free(g->indices); free(g); return NULL;
+        }
+        memcpy(g->uvs, uvs, sizeof(float) * 2 * vc);
+    }
     return g;
 }
 
@@ -88,6 +99,7 @@ static void sw_geometry_destroy(sw_geometry* g) {
     free(g->positions);
     free(g->normals);
     free(g->colors);
+    free(g->uvs);
     free(g->indices);
     free(g);
 }
@@ -148,6 +160,7 @@ static void sw_submit(void* backend_ptr, const m3_frame* frame, const m3_draw_it
     const m3_material* material = draw->material;
     if (!material) return;
     m3_vec3 diffuse = m3_material_diffuse(material);
+    const m3_texture* texture = geometry->uvs ? m3_material_texture(material) : NULL;
 
     /* composite = proj * view * model */
     m3_mat4 view_model = m3_mat4_multiply(frame->view, draw->model);
@@ -251,6 +264,12 @@ static void sw_submit(void* backend_ptr, const m3_frame* frame, const m3_draw_it
             }
         }
 
+        /* Legacy flat draws ignore vertex color; textured flat draws modulate it. */
+        if (texture && shader->mode == M3_SHADING_FLAT && geometry->colors) {
+            uint32_t ids[3] = {i0, i1, i2};
+            for (int k = 0; k < 3; k++) for (int c = 0; c < 3; c++)
+                vcolor[k][c] *= geometry->colors[3*(size_t)ids[k]+c];
+        }
         /* perspective-correct depth interpolation */
         float inv_w[3] = { 1.0f / clip_w[0], 1.0f / clip_w[1], 1.0f / clip_w[2] };
 
@@ -282,6 +301,14 @@ static void sw_submit(void* backend_ptr, const m3_frame* frame, const m3_draw_it
 
                 int pixel_idx = y * w + x;
                 if (depth < backend->zbuffer[pixel_idx]) {
+                    if (texture && den > 1e-12f) {
+                        float a = lw0 * inv_w[0], b = lw1 * inv_w[1], c = lw2 * inv_w[2];
+                        float u = (a * geometry->uvs[2*i0] + b * geometry->uvs[2*i1] + c * geometry->uvs[2*i2]) / den;
+                        float v = (a * geometry->uvs[2*i0+1] + b * geometry->uvs[2*i1+1] + c * geometry->uvs[2*i2+1]) / den;
+                        float rgba[4];
+                        m3_texture_sample(texture, u, v, rgba);
+                        cr *= rgba[0]; cg *= rgba[1]; cb *= rgba[2];
+                    }
                     backend->zbuffer[pixel_idx] = depth;
                     backend->buffer[pixel_idx * 3 + 0] = sw_clamp01(cr);
                     backend->buffer[pixel_idx * 3 + 1] = sw_clamp01(cg);

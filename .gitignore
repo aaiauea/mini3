@@ -14,3 +14,6 @@ out/
 *.swp
 .DS_Store
 Thumbs.db
+
+# optional browser-test tooling and local build tools
+.cache/

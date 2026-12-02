@@ -33,7 +33,7 @@ TEST(cube_geometry) {
 TEST(sphere_geometry) {
     m3_mesh* sphere = m3_mesh_sphere(1.0f, 8, 12);
     CHECK(sphere != NULL);
-    CHECK(m3_mesh_vertex_count(sphere) == 9 * 12);
+    CHECK(m3_mesh_vertex_count(sphere) == 9 * 13);
     CHECK(m3_mesh_triangle_count(sphere) == 8 * 12 * 2);
     /* every vertex should be at radius 1 */
     const m3_vec3* pos = m3_mesh_positions(sphere);
@@ -79,8 +79,7 @@ TEST(mesh_create_validation) {
     m3_mesh* mesh = m3_mesh_create(&good_desc);
     CHECK(mesh != NULL);
     CHECK(m3_mesh_vertex_count(mesh) == 4);
-    /* indices are duplicated -> invalid under this mode, but the loader accepts them
-       (it does not validate index range beyond these checks); destroy */
+    /* Degenerate triangles are accepted; indices must still be in range. */
     m3_mesh_destroy(mesh);
 }
 
