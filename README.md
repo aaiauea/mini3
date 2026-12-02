@@ -99,3 +99,17 @@ MIT — see `LICENSE`.
 
 Active development. See `docs/ARCHITECTURE.md` for what is deliberately
 excluded (no shadows, PBR, post, physics) and what to build next.
+
+### Textures and UV mapping
+
+Meshes accept optional interleaved UV pairs via `m3_mesh_desc.uvs` and expose
+them through `m3_mesh_uvs()`. Cube, plane, and sphere primitives include UVs.
+`mini3/m3_texture.h` provides copied raw RGB8/RGBA8 texture storage, nearest or
+bilinear sampling, and repeat or clamp wrapping. Materials borrow a texture
+with `m3_material_set_texture()`; untextured materials continue working.
+
+Run `make texture-demo` (or CMake's `texture_native`) to write a textured quad to
+`texture.ppm`. See [`examples/texture_native/main.c`](examples/texture_native/main.c)
+for mesh UVs, raw RGBA creation, assignment, rendering, and explicit cleanup.
+See [architecture and ownership](docs/ARCHITECTURE.md#uvs-and-textures) and
+[WebGL2 setup/testing](docs/WEBGL2_DEMO.md#texture-support).
