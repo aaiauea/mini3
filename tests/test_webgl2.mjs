@@ -42,8 +42,28 @@ try {
         check(r.createGeometry({...mesh,uvs:[NaN,0,0,0,0,0]})===null,'reject NaN');
         check(r.createGeometry({...mesh,indices:[0,1,3]})===null,'reject bad indices');
         const pixels=new Uint8Array([255,0,0,255,0,255,0,128,0,0,255,64,255,255,255,0]);
+        // Resource methods own binding state, just like submit/createGeometry.
+        // Upload/configuration must work with a nonzero active unit and must
+        // configure the requested resource rather than an unrelated binding.
+        gl.activeTexture(gl.TEXTURE3);
+        const unrelated=gl.createTexture();
+        gl.bindTexture(gl.TEXTURE_2D,unrelated);
+        gl.pixelStorei(gl.UNPACK_ALIGNMENT,8);
         const t=r.createTexture({pixels,width:2,height:2,format:'rgba8'});
-        check(!!t,'RGBA upload'); pixels.fill(0); // source not retained
+        check(!!t,'RGBA upload on nondefault texture unit');
+        check(gl.getParameter(gl.UNPACK_ALIGNMENT)===8,'temporary upload alignment restored');
+        gl.bindTexture(gl.TEXTURE_2D,unrelated);
+        check(gl.getTexParameter(gl.TEXTURE_2D,gl.TEXTURE_MAG_FILTER)===gl.LINEAR,'unrelated texture unchanged');
+        gl.activeTexture(gl.TEXTURE5);
+        gl.bindTexture(gl.TEXTURE_2D,unrelated);
+        check(r.setTextureFilter(t,'linear'),'configure filter on another active unit');
+        check(r.setTextureWrap(t,'clamp'),'configure wrap on another active unit');
+        gl.bindTexture(gl.TEXTURE_2D,t.handle);
+        check(gl.getTexParameter(gl.TEXTURE_2D,gl.TEXTURE_MIN_FILTER)===gl.LINEAR,'requested texture filter');
+        check(gl.getTexParameter(gl.TEXTURE_2D,gl.TEXTURE_WRAP_S)===gl.CLAMP_TO_EDGE,'requested texture wrap');
+        r.setTextureFilter(t,'nearest'); r.setTextureWrap(t,'repeat');
+        gl.deleteTexture(unrelated);
+        pixels.fill(0); // source not retained
         check(r.createTexture({pixels,width:0,height:2,format:'rgba8'})===null,'bad dimensions');
         check(r.createTexture({pixels,width:2,height:2,format:'invalid'})===null,'bad format');
         check(r.createTexture({pixels:pixels.subarray(1),width:2,height:2,format:'rgba8'})===null,'bad byte count');
@@ -68,8 +88,8 @@ try {
         }
         const s=r.createShader(SHADING.GOURAUD);
         // Use constant UVs to test exact filtering and boundary conventions.
-        function sample(u,v,expected) {
-            const geo=r.createGeometry({...mesh,uvs:[u,v,u,v,u,v]}); draw(geo,s,t,[1,1,1]);
+        function sample(u,v,expected,texture=t) {
+            const geo=r.createGeometry({...mesh,uvs:[u,v,u,v,u,v]}); draw(geo,s,texture,[1,1,1]);
             const p=pixel(32,32);
             for(let c=0;c<3;c++) near(p[c],expected[c]*255*0.25,'sampling');
             r.destroyGeometry(geo);
@@ -79,6 +99,24 @@ try {
         check(r.setTextureFilter(t,'linear'),'linear'); sample(0.5,0.5,[0.5,0.5,0.5]);
         sample(0.375,0.25,[0.75,0.25,0]); sample(0,0,[1,0,0]);
         r.setTextureWrap(t,'repeat'); sample(0,0,[0.5,0.5,0.5]);
+        // Same longitude/latitude endpoint cases as the native sphere tests:
+        // repeat joins seam edges and both V endpoints, clamp separates poles.
+        const stripes=r.createTexture({pixels:new Uint8Array([
+            0,0,0,85,0,0,170,0,0,255,0,0,
+            0,255,0,85,255,0,170,255,0,255,255,0,
+        ]),width:4,height:2,format:'rgb8'});
+        check(!!stripes,'sphere seam test texture');
+        for (const filter of ['nearest','linear']) {
+            r.setTextureFilter(stripes,filter);
+            const edge=filter==='linear' ? 0.5 : 0;
+            sample(0,0.25,[edge,0,0],stripes); sample(1,0.25,[edge,0,0],stripes);
+            const row=filter==='linear' ? 0.5 : 0;
+            sample(0.375,0,[1/3,row,0],stripes); sample(0.375,1,[1/3,row,0],stripes);
+            r.setTextureWrap(stripes,'clamp');
+            sample(0.375,0,[1/3,0,0],stripes); sample(0.375,1,[1/3,1,0],stripes);
+            r.setTextureWrap(stripes,'repeat');
+        }
+        r.destroyTexture(stripes);
         // RGB rows with 3 bytes require UNPACK_ALIGNMENT=1.
         const rgb=r.createTexture({pixels:new Uint8Array([10,20,30,100,150,200]),width:1,height:2,format:'rgb8'});
         check(!!rgb,'RGB upload'); draw(g,s,rgb,[1,1,1]);

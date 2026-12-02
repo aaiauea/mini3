@@ -30,15 +30,22 @@ typedef struct {
     const uint32_t* indices;     /* triangle indices; required */
     size_t vertex_count;
     size_t index_count;          /* should be a multiple of 3 */
-    const float* uvs;            /* optional interleaved U,V; 2 per vertex */
+    const float* uvs;            /* optional interleaved U,V; 2 per vertex;
+                                 * used ONLY by m3_mesh_create_with_uvs() */
 } m3_mesh_desc;
 
-/* Invalid indices, nonfinite attributes, size overflow and allocation failures
- * are rejected with NULL. UVs may be outside [0,1] for wrapping.
- * Initialize descriptors with {0} or designated initializers.
- * Mesh lifecycle. Both may be NULL for no mesh/material. */
+/* Legacy constructor: reads only the original six descriptor fields and
+ * creates a mesh WITHOUT UVs, regardless of desc->uvs. This keeps old callers
+ * that assign only those fields safe even if the appended field is uninitialized.
+ * Invalid indices, nonfinite attributes, size overflow and allocation failures
+ * are rejected with NULL. */
 m3_mesh* m3_mesh_create(const m3_mesh_desc* desc);
-void     m3_mesh_destroy(m3_mesh* mesh);
+/* Explicit UV opt-in: also reads and copies desc->uvs (NULL means no UVs).
+ * Initialize ALL fields, preferably with {0} or designated initializers.
+ * Nonfinite UVs are rejected; finite UVs outside [0,1] allow wrapping.
+ * Like m3_mesh_create(), returns NULL on invalid input/allocation failure. */
+m3_mesh* m3_mesh_create_with_uvs(const m3_mesh_desc* desc);
+void     m3_mesh_destroy(m3_mesh* mesh); /* accepts NULL */
 
 /* Accessors (const views into the mesh — do not free or mutate). */
 size_t   m3_mesh_vertex_count(const m3_mesh* mesh);

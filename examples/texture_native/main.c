@@ -15,7 +15,7 @@ int main(int argc, char** argv) {
         30,90,220,255, 255,255,255,255
     };
     m3_texture_desc texture_desc = {pixels,2,2,M3_TEXTURE_RGBA8};
-    m3_mesh* mesh = m3_mesh_create(&mesh_desc);
+    m3_mesh* mesh = m3_mesh_create_with_uvs(&mesh_desc);
     m3_texture* texture = m3_texture_create(&texture_desc);
     m3_material* material = m3_material_create(M3_VEC3(1,0.8f,0.6f),M3_SHADING_FLAT);
     m3_camera* camera = m3_camera_create(60,1,0.1f,100);

@@ -24,7 +24,7 @@ static m3_mesh* triangle(int uv, int perspective) {
     if (perspective) p[1]=M3_VEC3(3.2f,-3.2f,-4);
     float colors[]={0.5f,0.5f,0.5f, 0.5f,0.5f,0.5f, 0.5f,0.5f,0.5f};
     float uvs[]={0,0, 1,0, 0,1}; uint32_t idx[]={0,1,2};
-    return m3_mesh_create(&(m3_mesh_desc){.positions=p,.colors=colors,.indices=idx,
+    return m3_mesh_create_with_uvs(&(m3_mesh_desc){.positions=p,.colors=colors,.indices=idx,
         .vertex_count=3,.index_count=3,.uvs=uv ? uvs : NULL});
 }
 TEST(modulation_and_fallbacks) {
@@ -101,7 +101,7 @@ TEST(depth_and_live_sampler_state) {
     m3_vec3 p[]={{-1,-1,0},{3,-1,0},{-1,3,0}};
     float uv[]={1.25f,0.25f, 1.25f,0.25f, 1.25f,0.25f};
     uint32_t idx[]={0,1,2};
-    m3_mesh* mesh=m3_mesh_create(&(m3_mesh_desc){.positions=p,.uvs=uv,.indices=idx,.vertex_count=3,.index_count=3});
+    m3_mesh* mesh=m3_mesh_create_with_uvs(&(m3_mesh_desc){.positions=p,.uvs=uv,.indices=idx,.vertex_count=3,.index_count=3});
     const m3_renderer_interface* r=&m3_software_renderer;
     m3_software* b=m3_software_create(); CHECK(r->set_viewport(b,0,0,64,64));
     void* g=r->create_geometry(b,mesh); void* shader=r->create_shader(b,M3_SHADING_FLAT);

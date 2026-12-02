@@ -16,7 +16,7 @@ struct m3_mesh {
     uint32_t* indices;
 };
 
-m3_mesh* m3_mesh_create(const m3_mesh_desc* desc) {
+static m3_mesh* mesh_create(const m3_mesh_desc* desc, const float* uvs) {
     if (!desc || !desc->positions || !desc->indices || desc->vertex_count == 0 || desc->index_count == 0)
         return NULL;
     if (desc->index_count % 3 != 0) return NULL;
@@ -36,7 +36,7 @@ m3_mesh* m3_mesh_create(const m3_mesh_desc* desc) {
         }
         if (desc->colors) for (int c = 0; c < 3; c++)
             if (!isfinite(desc->colors[3*i+c])) return NULL;
-        if (desc->uvs && (!isfinite(desc->uvs[2*i]) || !isfinite(desc->uvs[2*i+1]))) return NULL;
+        if (uvs && (!isfinite(uvs[2*i]) || !isfinite(uvs[2*i+1]))) return NULL;
     }
 
     m3_mesh* mesh = calloc(1, sizeof(m3_mesh));
@@ -60,12 +60,22 @@ m3_mesh* m3_mesh_create(const m3_mesh_desc* desc) {
         if (!mesh->colors) { m3_mesh_destroy(mesh); return NULL; }
         memcpy(mesh->colors, desc->colors, sizeof(float) * 3 * desc->vertex_count);
     }
-    if (desc->uvs) {
+    if (uvs) {
         mesh->uvs = malloc(sizeof(float) * 2 * desc->vertex_count);
         if (!mesh->uvs) { m3_mesh_destroy(mesh); return NULL; }
-        memcpy(mesh->uvs, desc->uvs, sizeof(float) * 2 * desc->vertex_count);
+        memcpy(mesh->uvs, uvs, sizeof(float) * 2 * desc->vertex_count);
     }
     return mesh;
+}
+
+/* Never inspect the appended field on the legacy entry point: callers may
+ * initialize only the original six members, leaving uvs indeterminate. */
+m3_mesh* m3_mesh_create(const m3_mesh_desc* desc) {
+    return mesh_create(desc, NULL);
+}
+
+m3_mesh* m3_mesh_create_with_uvs(const m3_mesh_desc* desc) {
+    return desc ? mesh_create(desc, desc->uvs) : NULL;
 }
 
 void m3_mesh_destroy(m3_mesh* mesh) {
@@ -151,7 +161,7 @@ m3_mesh* m3_mesh_cube(float side) {
         .vertex_count = 24,
         .index_count = 36,
     };
-    return m3_mesh_create(&desc);
+    return m3_mesh_create_with_uvs(&desc);
 }
 
 m3_mesh* m3_mesh_sphere(float radius, uint32_t rings, uint32_t segments) {
@@ -212,7 +222,7 @@ m3_mesh* m3_mesh_sphere(float radius, uint32_t rings, uint32_t segments) {
         .vertex_count = vcount,
         .index_count = icount,
     };
-    m3_mesh* mesh = m3_mesh_create(&desc);
+    m3_mesh* mesh = m3_mesh_create_with_uvs(&desc);
     free(positions); free(normals); free(colors); free(indices); free(uvs);
     return mesh;
 }
@@ -240,5 +250,5 @@ m3_mesh* m3_mesh_plane(float width, float depth) {
         .vertex_count = 4,
         .index_count = 6,
     };
-    return m3_mesh_create(&desc);
+    return m3_mesh_create_with_uvs(&desc);
 }

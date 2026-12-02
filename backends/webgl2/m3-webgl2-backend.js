@@ -5,6 +5,15 @@
  * the browser's WebGL2. It is intentionally small and readable — the WebGL 2
  * mechanics themselves are the reference for writing other backends.
  *
+ * Context state contract:
+ *   This backend owns the WebGL context state while in use, including during
+ *   resource setup. Calls may overwrite texture/buffer/VAO/program bindings,
+ *   the active texture unit and render state; they do not save/restore shared
+ *   context state. External GL users must restore default pixel-unpack state
+ *   before uploads (UNPACK_ALIGNMENT may differ), and reestablish their own
+ *   state afterward. createTexture temporarily sets/restores UNPACK_ALIGNMENT
+ *   for tightly packed RGB rows; that is not a general state-preservation API.
+ *
  * Design:
  *   - flat shading: fragment-shader face normal via dFdx/dFdy (ES 3.00)
  *   - Gouraud shading: per-vertex lighting in the vertex shader

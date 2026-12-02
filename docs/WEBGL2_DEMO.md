@@ -92,6 +92,20 @@ Backend destruction frees all remaining geometry, shaders, and textures.
 There is no C/wasm connection, image loader, mipmapping, or alpha blending.
 Only the first directional light is consumed by this existing backend.
 
+### WebGL context state contract
+
+The backend owns context state during setup and rendering; it is not a
+state-preserving adapter for a shared context. This matches existing geometry
+and frame methods, which overwrite VAO/buffer/program bindings and render state.
+Texture creation and sampler setters may overwrite the current texture binding;
+frame submission selects texture unit 0. Callers must not rely on active units,
+bindings, or other render state surviving backend calls. Applications interleaving
+external WebGL work must reestablish their own state afterward, and restore
+standard pixel-unpack state (no row/skip offsets, flip, premultiplication, or
+pixel-unpack buffer) before backend uploads. `UNPACK_ALIGNMENT` is the exception:
+`createTexture()` temporarily sets it to 1 for packed RGB rows and restores it.
+This local convenience does not imply preservation of other shared state.
+
 ### Automated WebGL2 tests (optional development dependencies)
 
 Native builds/tests remain dependency-free. For actual shader compilation and

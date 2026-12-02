@@ -87,9 +87,17 @@ recipe for adding a future real backend.
 
 Meshes own copied optional interleaved `float` UV pairs, exposed to every
 backend by `m3_mesh_uvs()`. The `uvs` field is appended to `m3_mesh_desc` to keep
-old aggregate field order. Use zero initialization or designated initializers;
-code that assigns individual fields of an uninitialized descriptor must now
-initialize `uvs` too. Rebuild consumers after this public struct extension.
+old aggregate field order. **`m3_mesh_create()` remains the legacy, no-UV
+constructor and never reads the appended field**, even when it is non-NULL.
+This keeps callers that assign only the original six fields safe; portable C
+cannot infer whether an appended pointer was initialized. UV input requires
+explicit opt-in via **`m3_mesh_create_with_uvs()`**, with all descriptor fields
+initialized (prefer zero or designated initialization). That constructor
+copies `uvs`, or creates a no-UV mesh if it is NULL. PR-era callers that used
+`m3_mesh_create()` with `.uvs` must change the constructor call. No original
+fields are reordered and the original entry point/ownership rules are unchanged.
+The descriptor is still larger than before this feature; rebuild consumers
+rather than assuming general binary compatibility for the extended struct.
 Creation rejects invalid index ranges, nonfinite attributes, and size overflow.
 As with other C arrays, callers must supply buffers large enough for the counts.
 
@@ -99,6 +107,11 @@ U follows longitude, V goes south to north. Each elevation row now contains
 `segments + 1` vertices, including identical seam positions at U=0 and U=1.
 Indices never bridge the discontinuity. The existing pole rows/degenerate cap
 triangles are retained; geometry is not expanded into per-triangle vertices.
+Lat-long mapping necessarily has a singularity/distortion at each pole, where
+different U values share the same position. These cap rows and their near-zero
+areas already existed before UV support. Both wrap axes currently share one
+setting: repeat identifies V=0 with V=1 as well as joining the longitude seam;
+clamp keeps north/south texture rows distinct. Independent U/V wrap is not exposed.
 
 `m3_texture` is a CPU resource independent of any renderer, accepting tightly
 packed RGB8 or RGBA8 pixels. It copies input storage and exposes an immutable
