@@ -53,8 +53,8 @@ float shadowVisibility(highp vec3 world) {
     ivec2 size = textureSize(uShadowMap, 0);
     ivec2 center = min(ivec2(floor(p.xy * vec2(size))), size-1);
     float lit = 0.0;
-    for (int y = -4; y <= 4; y++) for (int x = -4; x <= 4; x++) {
-        if (abs(x) > uPCFRadius || abs(y) > uPCFRadius) continue;
+    /* Loop bound equals the tap count; out-of-map taps still count as lit. */
+    for (int y = -uPCFRadius; y <= uPCFRadius; y++) for (int x = -uPCFRadius; x <= uPCFRadius; x++) {
         ivec2 tap = center + ivec2(x,y);
         if (any(lessThan(tap, ivec2(0))) || any(greaterThanEqual(tap, size))) lit += 1.0;
         else lit += p.z-uShadowBias <= texelFetch(uShadowMap, tap, 0).r ? 1.0 : 0.0;

@@ -230,4 +230,124 @@ TEST(mock_and_optional_contract) {
     CHECK(!m3_renderer_set_shadow(&legacy,NULL,0,NULL,NULL));
     m3_renderer_destroy_depth_target(&legacy,NULL,NULL);
 }
-TEST_MAIN(RUN(configuration_and_comparison); RUN(software_targets_and_lighting); RUN(fragment_projection_and_pcf); RUN(mock_and_optional_contract);)
+/* Preserve the pre-refactor implementation as an independent test oracle.
+ * Do not call m3_shadow_visibility here: that public wrapper now delegates to
+ * the prepared implementation, so comparing those two APIs is tautological. */
+static float reference_shadow_visibility(const m3_shadow_config* c,
+                                         const float* depths, m3_vec3 p) {
+    if (!m3_shadow_config_valid(c) || !c->enabled || !depths) return 1;
+    m3_mat4 m = m3_mat4_multiply(c->proj, c->view);
+    float w = m.m[3]*p.x + m.m[7]*p.y + m.m[11]*p.z + m.m[15];
+    if (!isfinite(w) || w <= 0) return 1;
+    float x = (m.m[0]*p.x + m.m[4]*p.y + m.m[8]*p.z + m.m[12])/w;
+    float y = (m.m[1]*p.x + m.m[5]*p.y + m.m[9]*p.z + m.m[13])/w;
+    float z = (m.m[2]*p.x + m.m[6]*p.y + m.m[10]*p.z + m.m[14])/w;
+    if (!isfinite(x) || !isfinite(y) || !isfinite(z) ||
+        x < -1 || x > 1 || y < -1 || y > 1 || z < -1 || z > 1) return 1;
+    int size = c->resolution;
+    int cx = (int)floorf((x*0.5f+0.5f)*size);
+    int cy = (int)floorf((0.5f-y*0.5f)*size);
+    if (cx == size) cx--;
+    if (cy == size) cy--;
+    float lit = 0;
+    int radius = c->pcf_radius;
+    for (int dy = -radius; dy <= radius; dy++)
+        for (int dx = -radius; dx <= radius; dx++) {
+            int sx = cx+dx, sy = cy+dy;
+            if (sx < 0 || sy < 0 || sx >= size || sy >= size ||
+                z*0.5f+0.5f-c->bias <= depths[sy*size+sx]*0.5f+0.5f) lit++;
+        }
+    return lit / ((2*radius+1)*(2*radius+1));
+}
+
+/* Prepared hot-path form must match the pre-refactor reference and must
+ * degenerate to always-lit for NULL/invalid/disabled configurations. */
+TEST(prepared_visibility_equivalence) {
+    float depths[256];
+    for (int i = 0; i < 256; i++)
+        depths[i] = -1.0f + 2.0f*(float)((i*7)%17)/16.0f; /* deterministic varied map */
+    m3_shadow_config c; m3_shadow_config_init(&c);
+    CHECK(m3_shadow_directional(&c,M3_VEC3(2,3,4),M3_VEC3(1,2,3),-2,2,-2,2,.5f,8));
+    const int resolutions[] = {1, 4, 16};
+    const float biases[] = {0, .01f, .3f};
+    for (int ri = 0; ri < 3; ri++) for (int pi = 0; pi < 3; pi++) {
+        c.enabled = true; c.resolution = resolutions[ri]; c.bias = biases[pi];
+        for (int radius = 0; radius <= 4; radius++) {
+            c.pcf_radius = radius;
+            m3_shadow_prepared prep = m3_shadow_prepare(&c);
+            CHECK(prep.active);
+            CHECK(prep.resolution == c.resolution && prep.bias == c.bias && prep.pcf_radius == c.pcf_radius);
+            for (int k = 0; k < 512; k++) {
+                m3_vec3 p = M3_VEC3(-3 + 6.0f*((k*13)%97)/96.0f,
+                                    -3 + 6.0f*((k*29)%89)/88.0f,
+                                    -9 + 16.0f*((k*41)%83)/82.0f);
+                CHECK(reference_shadow_visibility(&c, depths, p) ==
+                      m3_shadow_visibility_prepared(&prep, depths, p));
+            }
+        }
+    }
+    /* disabled / invalid / NULL configs prepare always-lit */
+    c.enabled = false;
+    CHECK(!m3_shadow_prepare(&c).active);
+    CHECK(m3_shadow_visibility_prepared(&(m3_shadow_prepared){0}, depths, M3_VEC3(0,0,0)) == 1);
+    CHECK(!m3_shadow_prepare(NULL).active);
+    c.enabled = true; c.resolution = 0;
+    CHECK(!m3_shadow_prepare(&c).active);
+    m3_shadow_prepared prep = m3_shadow_prepare(&c);
+    CHECK(m3_shadow_visibility_prepared(&prep, depths, M3_VEC3(0,0,0)) == 1);
+    CHECK(m3_shadow_visibility_prepared(NULL, depths, M3_VEC3(0,0,0)) == 1);
+    CHECK(m3_shadow_visibility_prepared(&prep, NULL, M3_VEC3(0,0,0)) == 1);
+}
+
+/* The rasterizer's prepared hot path must reproduce reference-visibility
+ * colors exactly (bit-identical pixels) across lit, PCF-filtered and shadowed
+ * fragments; flat/Gouraud integration is covered by the tests above. */
+TEST(prepared_hot_path_pixels) {
+    const m3_renderer_interface* r = &m3_software_renderer;
+    m3_software* b = m3_software_create();
+    CHECK(r->set_viewport(b,0,0,16,16));
+    m3_mesh* mesh = triangle();
+    m3_material* mat = m3_material_create(M3_VEC3(1,1,1),M3_SHADING_FLAT);
+    void* g = r->create_geometry(b,mesh), *s = r->create_shader(b,M3_SHADING_FLAT);
+    m3_shadow_config c = config(8);
+    void* t = r->create_depth_target(b,c.resolution);
+    CHECK(t);
+    m3_frame light = {0}; light.view = c.view; light.proj = c.proj;
+    /* Caster covers the right portion of the light map, wide enough to leave
+     * an interior shadow region as well as a PCF-filtered boundary. */
+    m3_draw_item draw = {mesh,mat,m3_mat4_translation(M3_VEC3(.75f,0,.5f))};
+    CHECK(r->set_depth_target(b,t));
+    r->begin_frame(b,&light); r->submit(b,&light,&draw,g,s); r->end_frame(b,&light);
+    float depths[64];
+    for (int y=0;y<8;y++) for (int x=0;x<8;x++)
+        CHECK(m3_software_get_depth(b,t,x,y,&depths[y*8+x]));
+    CHECK(r->set_depth_target(b,NULL));
+    m3_frame f = {0}; f.view = f.proj = m3_mat4_identity();
+    m3_lighting_init(&f.lights);
+    m3_lighting_set_ambient(&f.lights,M3_VEC3(.1f,.1f,.1f));
+    m3_lighting_add_directional(&f.lights,M3_VEC3(0,0,1),M3_VEC3(.5f,0,0));
+    draw.model = m3_mat4_translation(M3_VEC3(0,0,-.5f));
+    CHECK(r->set_shadow(b,0,t,&c));
+    r->begin_frame(b,&f); r->submit(b,&f,&draw,g,s); r->end_frame(b,&f);
+    int fully_lit = 0, partially_shadowed = 0, fully_shadowed = 0;
+    for (int y=0;y<16;y++) for (int x=0;x<16;x++) {
+        float rgb[3], expected[3];
+        CHECK(m3_software_get_pixel(b,x,y,rgb));
+        /* Independent pre-refactor oracle, not the public wrapper. */
+        float z = -.5f; /* receiver plane's world-space Z coordinate */
+        float v = reference_shadow_visibility(&c,depths,M3_VEC3((x+0.5f)/8-1,1-(y+0.5f)/8,z));
+        if (v <= 0.0f) fully_shadowed++;
+        else if (v >= 1.0f) fully_lit++;
+        else partially_shadowed++;
+        expected[0] = .1f + v*.5f; expected[1] = .1f; expected[2] = .1f;
+        CHECK_NEAR(rgb[0],expected[0],1e-6f); CHECK_NEAR(rgb[1],expected[1],1e-6f);
+        CHECK_NEAR(rgb[2],expected[2],1e-6f);
+    }
+    /* Prove the fixture actually exercises all three visibility classes. */
+    CHECK(fully_lit > 0);
+    CHECK(partially_shadowed > 0);
+    CHECK(fully_shadowed > 0);
+    r->destroy_shader(b,s); r->destroy_geometry(b,g);
+    m3_material_destroy(mat); m3_mesh_destroy(mesh); m3_software_destroy(b);
+}
+TEST_MAIN(RUN(configuration_and_comparison); RUN(software_targets_and_lighting); RUN(fragment_projection_and_pcf); RUN(mock_and_optional_contract); RUN(prepared_visibility_equivalence); RUN(prepared_hot_path_pixels);)

@@ -106,6 +106,18 @@ map count as lit, not repeated/clamped occluders. Radius 0 is one comparison.
 `m3_shadow_visibility` is the allocation-free CPU reference; GLSL implements the
 same policy using nearest `texelFetch`, not hardware depth interpolation.
 
+### Hot paths: prepare once, evaluate per fragment
+
+`m3_shadow_visibility` validates the configuration and recomputes `proj * view`
+on every call, which is correct but wasteful per fragment: a bound
+configuration is immutable while the backend holds it. `m3_shadow_prepare`
+validates and combines once; `m3_shadow_visibility_prepared` then evaluates
+fragments without re-validating or re-multiplying, with bit-identical results.
+The software backend prepares each binding when it is attached via `set_shadow`
+and evaluates the prepared form per fragment; custom backends with per-fragment
+shadow evaluation should do the same. A NULL, invalid or disabled configuration
+prepares an always-lit form.
+
 ## Backends and scope
 
 - **Software:** the existing `sw_submit` transforms, barycentrics, depth
@@ -136,6 +148,8 @@ bindings leave room for future cubemap face passes without core GPU concepts.
 nearest light depth, bias, exact comparisons, PCF radii/borders/outside coordinates,
 multiple targets and light slots, camera color/depth preservation, flat/Gouraud
 integration, bit-identical disabled output, perspective-correct fragment
-coordinates on a tilted receiver, mock state and unsupported legacy backends.
+coordinates on a tilted receiver, mock state and unsupported legacy backends,
+and prepared-form equivalence with a pre-refactor reference oracle across resolutions,
+biases and PCF radii.
 `make test-webgl2` adds real shader/FBO/depth/PCF pixel-readback checks (see
 [setup](WEBGL2_DEMO.md#automated-webgl2-tests-optional-development-dependencies)).

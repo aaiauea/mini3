@@ -183,7 +183,7 @@ static void sw_submit(void* backend_ptr, const m3_frame* frame, const m3_draw_it
     float* zbuffer = depth_only ? backend->depth.active->depths : backend->zbuffer;
     bool shadowed = false;
     if (!depth_only) for (int i = 0; i < M3_MAX_DIRECTIONAL_LIGHTS; i++)
-        if (backend->depth.shadows[i].target && backend->depth.shadows[i].config.enabled) shadowed = true;
+        if (backend->depth.shadows[i].target && backend->depth.shadows[i].prepared.active) shadowed = true;
     if (w <= 0 || h <= 0) return;
 
     size_t vc = geometry->vertex_count;
@@ -350,7 +350,9 @@ static void sw_submit(void* backend_ptr, const m3_frame* frame, const m3_draw_it
                         for (size_t j = 0; j < frame->lights.directional_count && j < M3_MAX_DIRECTIONAL_LIGHTS; j++) {
                             m3_shadow_binding* binding = &backend->depth.shadows[j];
                             if (!binding->target) continue;
-                            float visibility = m3_shadow_visibility(&binding->config, binding->target->depths, world);
+                            /* Binding was prepared (validated + proj*view) when attached. */
+                            float visibility = m3_shadow_visibility_prepared(&binding->prepared,
+                                                                            binding->target->depths, world);
                             for (int c = 0; c < 3; c++)
                                 *channels[c] -= (1-visibility)*(light_color[j][0][c]*lw0 + light_color[j][1][c]*lw1 + light_color[j][2][c]*lw2);
                         }

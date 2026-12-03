@@ -13,6 +13,7 @@ typedef struct m3_depth_target {
 typedef struct {
     m3_depth_target* target;
     m3_shadow_config config;
+    m3_shadow_prepared prepared; /* cached at bind time; immutable while bound */
 } m3_shadow_binding;
 typedef struct {
     m3_depth_target *targets, *active;
@@ -45,10 +46,10 @@ static bool m3_depth_set(m3_depth_state* s, void* target) {
 static bool m3_depth_shadow(m3_depth_state* s, size_t i, void* target,
                              const m3_shadow_config* c) {
     if (s->in_frame || i >= M3_MAX_DIRECTIONAL_LIGHTS) return false;
-    if (!target) { s->shadows[i].target = NULL; return true; }
+    if (!target) { s->shadows[i].target = NULL; s->shadows[i].prepared.active = false; return true; }
     if (!m3_depth_has(s, target) || !m3_shadow_config_valid(c) ||
         ((m3_depth_target*)target)->size != c->resolution || s->active == target) return false;
-    s->shadows[i] = (m3_shadow_binding){target, *c};
+    s->shadows[i] = (m3_shadow_binding){target, *c, m3_shadow_prepare(c)};
     return true;
 }
 static void m3_depth_destroy(m3_depth_state* s, void* target) {

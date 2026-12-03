@@ -30,4 +30,23 @@ bool m3_shadow_directional(m3_shadow_config* config, m3_vec3 eye,
  * out-of-map PCF taps are lit. No allocations. Invalid input returns lit. */
 float m3_shadow_visibility(const m3_shadow_config* config, const float* depths,
                             m3_vec3 world_position);
+
+/* ---- precomputed form for fragment hot paths ----
+ * m3_shadow_visibility validates the configuration and combines proj*view for
+ * EVERY call, which is wasteful inside a per-fragment loop: a bound
+ * configuration is immutable while a backend holds it. Prepare once (per
+ * binding or frame), then evaluate fragments with the prepared form; results
+ * are bit-identical to m3_shadow_visibility. A NULL, invalid or disabled
+ * configuration prepares an always-lit form. */
+typedef struct {
+    m3_mat4 viewproj;        /* proj * view; identity when not active */
+    int resolution;
+    float bias;
+    int pcf_radius;
+    bool active;             /* false: visibility is always 1 */
+} m3_shadow_prepared;
+
+m3_shadow_prepared m3_shadow_prepare(const m3_shadow_config* config);
+float m3_shadow_visibility_prepared(const m3_shadow_prepared* prepared,
+                                    const float* depths, m3_vec3 world_position);
 #endif
