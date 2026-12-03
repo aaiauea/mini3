@@ -20,7 +20,7 @@ working examples, and the WebGL 2 browser backend
 ## 2. Implement the interface
 
 Copy the `m3_renderer_interface` shape from `include/mini3/m3_renderer.h`
-and fill every slot. The semantics are listed on that header; the rules:
+and fill every required slot (the appended depth-target callbacks are optional). The semantics are listed on that header; the rules:
 
 | Function | Contract |
 |---|---|
@@ -65,7 +65,10 @@ Depth: `proj` maps near→-1, far→+1 (GL conventions).
 ## 5. Checklist for the new backend
 
 - [ ] Compiles against the core headers only
-- [ ] Implements every vtable slot with the semantics above
+- [ ] Implements every required vtable slot with the semantics above
+- [ ] Leaves optional depth-target callbacks NULL, or implements the complete
+      [shadow target/lifecycle contract](SHADOWS.md) by reusing the normal depth
+      pipeline, never the camera depth attachment
 - [ ] `create_geometry` handles meshes with re-tessellated normals
 - [ ] `create_shader` handles BOTH flat and Gouraud (or returns NULL for
       one)

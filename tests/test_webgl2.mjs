@@ -24,7 +24,7 @@ try {
     page.on('console', msg => { if (msg.type() === 'error') errors.push(msg.text()); });
     await page.goto(`http://127.0.0.1:${server.address().port}`);
     const result = await page.evaluate(async () => {
-        const {WebGL2Backend, SHADING, makeCubeMesh} = await import('/backend.js');
+        const {WebGL2Backend, SHADING, makeCubeMesh, shadowConfig, directionalShadow} = await import('/backend.js');
         const gl = document.querySelector('canvas').getContext('webgl2', {antialias:false});
         if (!gl) throw new Error('WebGL2 context unavailable');
         let checks=0;
@@ -130,11 +130,96 @@ try {
         // Native top-origin pixel (38,48) corresponds to GL (38,15).
         const p=pixel(38,15); check(p[0]>50 && p[1]===0,'perspective UV (affine would be green)');
         r.destroyGeometry(pg);
+        // Dedicated light targets reuse submit/depth testing and never clear camera.
+        const shadowMesh={positions:[-1,-1,0,3,-1,0,-1,3,0],normals:[0,0,1,0,0,1,0,0,1],
+            indices:[0,1,2],vertexCount:3,indexCount:3};
+        const receiver=r.createGeometry(shadowMesh);
+        const caster=r.createGeometry({...shadowMesh,positions:[-0.32,-0.32,0,0.96,-0.32,0,-0.32,0.96,0]});
+        // At 3x3 resolution only the center texel is covered.
+        const sc=directionalShadow([0,0,2],[0,0,1],-1,1,-1,1,0,4,
+            {enabled:true,resolution:3,bias:0,pcfRadius:1});
+        check(shadowConfig().pcfRadius===1,'default 3x3 PCF');
+        check(r.createDepthTarget(0)===null && r.createDepthTarget(8193)===null,'invalid depth target');
+        const st=r.createDepthTarget(3), st2=r.createDepthTarget(3);
+        check(!!st && !!st2 && st!==st2,'independent FBO depth targets');
+        const foreign=new WebGL2Backend(gl);
+        check(!foreign.setDepthTarget(st),'foreign depth target rejected'); foreign.destroy();
+        check(!r.setShadow(4,st,sc),'invalid shadow light');
+        check(!r.setShadow(0,st,{...sc,resolution:4}),'shadow size mismatch');
+        check(!r.setShadow(0,st,{...sc,pcfRadius:5}),'bad PCF radius');
+        check(!r.setShadow(0,st,{...sc,bias:NaN}),'bad bias');
+        const cf={view:id,proj:id,lights:{ambient:[0.1,0.1,0.1],directional:[{direction:[0,0,1],color:[0.6,0.6,0.6]}]}};
+        const lf={...cf,view:sc.view,proj:sc.proj};
+        const model=z=>{const m=new Float32Array(id);m[14]=z;return m;};
+        const sd=z=>({model:model(z),material:{diffuse:[1,1,1]}});
+        for(const mode of Object.values(SHADING)) {
+            const shader=r.createShader(mode);
+            r.beginFrame(cf);r.submit(cf,sd(-0.5),receiver,shader);r.endFrame(cf);
+            const before=pixel(32,32);near(before[0],255*0.7,'baseline lighting');
+            check(r.setDepthTarget(st),'bind light target');
+            check(!r.setShadow(0,st,sc),'cannot sample active writer');
+            r.beginFrame(lf);
+            check(!r.setDepthTarget(null),'mid-frame target switch rejected');
+            check(r.createDepthTarget(3)===null,'mid-frame target allocation rejected');
+            r.destroyDepthTarget(st);check(r._depthTargets.has(st),'mid-frame deletion ignored');
+            r.submit(lf,sd(0.5),caster,shader);
+            r.submit(lf,sd(-0.5),caster,shader); // nearest must win, independent of order
+            r.submit(lf,sd(3),receiver,shader); // outside light near plane: clipped
+            r.endFrame(lf);
+            check(r.setDepthTarget(null),'restore camera');
+            near(pixel(32,32)[0],before[0],'shadow pass preserves camera color');
+            // Probe retained camera depth without clearing it: the farther draw
+            // must fail LESS. submit intentionally used without beginFrame here.
+            r.submit(cf,{model:model(0),material:{diffuse:[0,0,1]}},receiver,shader);
+            near(pixel(32,32)[0],before[0],'shadow pass preserves camera depth');
+            function shadowDraw(config,target=st) {
+                check(r.setShadow(0,target,config),'bind shadow');
+                r.beginFrame(cf);r.submit(cf,sd(-0.5),receiver,shader);r.endFrame(cf);
+                check(gl.getError()===gl.NO_ERROR,'shadow GL error');
+                return pixel(32,32)[0];
+            }
+            near(shadowDraw(sc),255*(0.1+0.6*8/9),'3x3 comparison average');
+            near(shadowDraw({...sc,pcfRadius:0}),255*0.1,'hard shadow, ambient preserved');
+            near(shadowDraw({...sc,pcfRadius:0,bias:0.251}),255*0.7,'normalized depth bias');
+            near(shadowDraw({...sc,enabled:false}),before[0],'disabled shadow compatibility');
+            near(shadowDraw(sc,st2),before[0],'second empty map independent');
+            const outside=new Float32Array(sc.view);outside[12]=4;
+            near(shadowDraw({...sc,view:outside}),before[0],'outside XY projection lit');
+            outside[12]=0;outside[14]=5;
+            near(shadowDraw({...sc,view:outside}),before[0],'outside Z projection lit');
+            check(r.setShadow(0,null,null),'detach shadow');
+        }
+        // PCF taps outside the map count as lit (not clamp-to-edge shadows).
+        check(r.setDepthTarget(st2),'bind full-map caster target');
+        r.beginFrame(lf);r.submit(lf,sd(0.5),receiver,s);r.endFrame(lf);
+        check(r.setDepthTarget(null),'restore for border test');
+        const borderView=new Float32Array(sc.view);
+        borderView[12]=-1.01; borderView[13]=-1.01;
+        check(r.setShadow(0,st2,{...sc,view:borderView}),'bind border projection');
+        r.beginFrame(cf);r.submit(cf,sd(-0.5),receiver,s);r.endFrame(cf);
+        near(pixel(32,32)[0],255*(0.1+0.6*5/9),'PCF border taps lit');
+        check(gl.getError()===gl.NO_ERROR,'border GL state');
+        // Incomplete FBO allocation fails cleanly without registering a resource.
+        const originalStatus=gl.checkFramebufferStatus.bind(gl);
+        gl.checkFramebufferStatus=()=>gl.FRAMEBUFFER_UNSUPPORTED;
+        const targetCount=r._depthTargets.size;
+        check(r.createDepthTarget(3)===null,'incomplete FBO rejected');
+        check(r._depthTargets.size===targetCount,'failed FBO not registered');
+        gl.checkFramebufferStatus=originalStatus;
+        const depthHandle=st.handle, depthFBO=st.framebuffer;
+        check(r.setShadow(0,st,sc),'bind before deletion');
+        check(r.setDepthTarget(st),'activate before deletion');
+        r.destroyDepthTarget(st);
+        check(!gl.isTexture(depthHandle) && !gl.isFramebuffer(depthFBO),'depth resource deletion');
+        check(r._depthTarget===null && r._shadows[0]===null,'deletion restores camera and detaches');
+        check(!r.setDepthTarget(st) && !r.setShadow(0,st,sc),'stale handles rejected');
+        const remainingDepth=st2.handle;
+        r.destroyGeometry(receiver);r.destroyGeometry(caster);
         const handle=t.handle; r.destroyTexture(t); check(!gl.isTexture(handle),'texture deletion');
         check(!r.setTextureFilter(t,'linear'),'destroyed resource rejected');
         const live=r.createTexture({pixels:new Uint8Array([1,2,3]),width:1,height:1,format:'rgb8'});
         const liveHandle=live.handle;
-        r.destroy(); check(!gl.isTexture(liveHandle),'backend texture cleanup'); check(r._textures.size===0 && r._geometries.size===0,'backend teardown');
+        r.destroy(); check(!gl.isTexture(remainingDepth),'depth cleanup'); check(!gl.isTexture(liveHandle),'backend texture cleanup'); check(r._textures.size===0 && r._geometries.size===0,'backend teardown');
         check(gl.getError()===gl.NO_ERROR,'final GL error');
         return {checks,renderer:gl.getParameter(gl.RENDERER)};
     });

@@ -56,3 +56,17 @@ void m3_renderer_end_frame(const m3_renderer_interface *renderer, void *backend,
                              const m3_frame *frame) {
     if (renderer && renderer->end_frame) renderer->end_frame(backend, frame);
 }
+
+void* m3_renderer_create_depth_target(const m3_renderer_interface* r, void* b, int size) {
+    return r && r->create_depth_target ? r->create_depth_target(b, size) : NULL;
+}
+void m3_renderer_destroy_depth_target(const m3_renderer_interface* r, void* b, void* t) {
+    if (r && r->destroy_depth_target) r->destroy_depth_target(b, t);
+}
+bool m3_renderer_set_depth_target(const m3_renderer_interface* r, void* b, void* t) {
+    return r && r->set_depth_target ? r->set_depth_target(b, t) : false;
+}
+bool m3_renderer_set_shadow(const m3_renderer_interface* r, void* b, size_t i,
+                            void* t, const m3_shadow_config* c) {
+    return r && r->set_shadow ? r->set_shadow(b, i, t, c) : false;
+}
