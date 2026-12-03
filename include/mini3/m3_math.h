@@ -85,6 +85,10 @@ m3_mat4 m3_mat4_normal_matrix(m3_mat4 m);
 /* OpenGL-style perspective projection matrix, right-handed.
  * fov in degrees. Near plane maps to ndc z = -1, far to z = +1. */
 m3_mat4 m3_mat4_perspective(float fov_y_deg, float aspect, float near, float far);
+/* OpenGL orthographic projection. Requires right > left, top > bottom,
+ * far > near >= 0; near maps to NDC -1, far to +1. */
+m3_mat4 m3_mat4_orthographic(float left, float right, float bottom, float top,
+                              float near, float far);
 /* Right-handed look-at view matrix looking down -z (OpenGL-style). */
 m3_mat4 m3_mat4_look_at(m3_vec3 eye, m3_vec3 center, m3_vec3 up);
 /* Translation component of the matrix (m[12], m[13], m[14]). */

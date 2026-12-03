@@ -20,6 +20,7 @@ add_library(m3core STATIC
   src/m3_geometry.c
   src/m3_texture.c
   src/m3_material.c
+  src/m3_shadow.c
   src/m3_light.c
   src/m3_camera.c
   src/m3_renderer.c
@@ -46,8 +47,12 @@ target_link_libraries(cube_native PRIVATE m3software m3core)
 add_executable(texture_native examples/texture_native/main.c)
 target_link_libraries(texture_native PRIVATE m3software m3core)
 
+add_executable(shadow_native examples/shadow_native/main.c)
+target_link_libraries(shadow_native PRIVATE m3software m3core)
+
 # ---------------------------------------------------------------- tests
 set(M3_TESTS
+  test_shadow
   test_math
   test_scene
   test_geometry_material
@@ -59,7 +64,7 @@ set(M3_TESTS
   test_texture_render
 )
 
-install(TARGETS cube_native texture_native m3core m3mock m3software
+install(TARGETS cube_native texture_native shadow_native m3core m3mock m3software
         ARCHIVE DESTINATION lib
         RUNTIME DESTINATION bin)
 

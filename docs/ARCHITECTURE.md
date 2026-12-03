@@ -62,6 +62,8 @@ set_viewport
 create_geometry / destroy_geometry
 create_shader  / destroy_shader
 begin_frame / submit / end_frame
+# optional shadow/depth-target extension
+create_depth_target / destroy_depth_target / set_depth_target / set_shadow
 ```
 
 Everything else — a backend's internal data layout, shader caching, program
@@ -70,7 +72,7 @@ recipe for adding a future real backend.
 
 ## Deliberately excluded (non-goals)
 
-- Shadows, PBR, post-processing, physics, audio, animation
+- PBR, post-processing, physics, audio, animation
 - Backend-specific code in the core (not allowed)
 - An opinionated scene-graph format, engine-wide singletons, threading
 
@@ -156,3 +158,11 @@ It is not a C/wasm binding. JavaScript materials borrow backend texture handles,
 which must belong to that backend. GPU resources are explicitly deleted or
 released when the backend is destroyed. It still supports only the first
 directional light (an existing limitation); C/software supports up to four.
+
+## Directional shadow maps
+
+The optional depth-target extension reuses existing backend depth calculation,
+rasterization and depth testing with separate camera/light storage. Core frames
+and lights retain their original layouts; explicit shadow bindings borrow targets
+and copy renderer-independent configuration. See [SHADOWS.md](SHADOWS.md) for the
+pass sequence, PCF contract, lifecycle, tests, backend details and limitations.

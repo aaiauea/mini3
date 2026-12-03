@@ -41,6 +41,9 @@ typedef struct {
         float model_x, model_y, model_z;
     } submits[64];
     int submit_record_count;  /* number of records stored (may exceed 64) */
+    void* depth_state; /* private; preserved by reset */
+    int depth_create_count, depth_destroy_count, depth_frame_count, depth_submit_count;
+    void* last_depth_target;
 } m3_mock_backend;
 
 /* The contract implementation. Global, static, no heap. */

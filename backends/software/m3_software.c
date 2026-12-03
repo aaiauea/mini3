@@ -12,6 +12,7 @@
  *   - fixed coordinate space: clip -> ndc -> screen (OpenGL-style, ndc z in [-1,1])
  */
 #include "m3_software.h"
+#include "../common/m3_depth_targets.h"
 #include <stdlib.h>
 #include <string.h>
 #include <math.h>
@@ -42,6 +43,7 @@ typedef struct {
 /* ------------------------------------------------------------------ */
 
 struct m3_software {
+    m3_depth_state depth;
     int width;
     int height;
     float clear_r, clear_g, clear_b;
@@ -131,7 +133,14 @@ static inline float sw_clamp01(float x) { return x < 0.0f ? 0.0f : (x > 1.0f ? 1
 
 static void sw_begin_frame(void* backend_ptr, const m3_frame* frame) {
     m3_software* backend = (m3_software*)backend_ptr;
-    if (!backend || !backend->buffer) return;
+    if (!backend || backend->depth.in_frame) return;
+    backend->depth.in_frame = true;
+    if (backend->depth.active) {
+        m3_depth_target* t = backend->depth.active;
+        for (size_t i = 0; i < (size_t)t->size*t->size; i++) t->depths[i] = 2;
+        return;
+    }
+    if (!backend->buffer) return;
     (void)frame;
     int n = backend->width * backend->height;
     for (int i = 0; i < n; i++) {
@@ -168,7 +177,13 @@ static void sw_submit(void* backend_ptr, const m3_frame* frame, const m3_draw_it
 
     m3_mat4 normal_mat = m3_mat4_normal_matrix(draw->model);
 
-    int w = backend->width, h = backend->height;
+    bool depth_only = backend->depth.active != NULL;
+    int w = depth_only ? backend->depth.active->size : backend->width;
+    int h = depth_only ? w : backend->height;
+    float* zbuffer = depth_only ? backend->depth.active->depths : backend->zbuffer;
+    bool shadowed = false;
+    if (!depth_only) for (int i = 0; i < M3_MAX_DIRECTIONAL_LIGHTS; i++)
+        if (backend->depth.shadows[i].target && backend->depth.shadows[i].prepared.active) shadowed = true;
     if (w <= 0 || h <= 0) return;
 
     size_t vc = geometry->vertex_count;
@@ -216,8 +231,11 @@ static void sw_submit(void* backend_ptr, const m3_frame* frame, const m3_draw_it
         if (fabsf(denom) < 1e-12f) continue;
 
         /* per-vertex shading colors */
-        float vcolor[3][3];
-        if (shader->mode == M3_SHADING_FLAT) {
+        float vcolor[3][3] = {{0}};
+        /* Separate each light's interpolated contribution, preserving Gouraud
+         * shading while evaluating visibility at the actual fragment. */
+        float light_color[M3_MAX_DIRECTIONAL_LIGHTS][3][3] = {{{0}}};
+        if (!depth_only && shader->mode == M3_SHADING_FLAT) {
             m3_vec3 local_pos[3] = { geometry->positions[i0], geometry->positions[i1], geometry->positions[i2] };
             m3_vec3 edge1 = m3_vec3_sub(local_pos[1], local_pos[0]);
             m3_vec3 edge2 = m3_vec3_sub(local_pos[2], local_pos[0]);
@@ -232,7 +250,7 @@ static void sw_submit(void* backend_ptr, const m3_frame* frame, const m3_draw_it
                 vcolor[k][1] = diffuse.y * intensity[1];
                 vcolor[k][2] = diffuse.z * intensity[2];
             }
-        } else {
+        } else if (!depth_only) {
             for (int k = 0; k < 3; k++) {
                 int idx = (k == 0) ? i0 : (k == 1) ? i1 : i2;
                 const m3_vec3* local_normal_s = geometry->normals ? &geometry->normals[idx] : NULL;
@@ -270,6 +288,25 @@ static void sw_submit(void* backend_ptr, const m3_frame* frame, const m3_draw_it
             for (int k = 0; k < 3; k++) for (int c = 0; c < 3; c++)
                 vcolor[k][c] *= geometry->colors[3*(size_t)ids[k]+c];
         }
+        if (shadowed) {
+            uint32_t ids[3] = {i0, i1, i2};
+            m3_vec3 face = m3_vec3_cross(m3_vec3_sub(geometry->positions[i1], geometry->positions[i0]),
+                                         m3_vec3_sub(geometry->positions[i2], geometry->positions[i0]));
+            for (int k = 0; k < 3; k++) {
+                m3_vec3 normal = shader->mode == M3_SHADING_GOURAUD && geometry->normals ? geometry->normals[ids[k]] : face;
+                normal = m3_mat4_transform_direction(normal_mat, normal);
+                if (!m3_vec3_normalize(normal, &normal)) normal = M3_VEC3(0,1,0);
+                for (size_t j = 0; j < frame->lights.directional_count && j < M3_MAX_DIRECTIONAL_LIGHTS; j++) {
+                    float ndl = fmaxf(0, m3_vec3_dot(normal, frame->lights.directional[j].direction));
+                    m3_vec3 col = frame->lights.directional[j].color;
+                    float d[3] = {diffuse.x*col.x, diffuse.y*col.y, diffuse.z*col.z};
+                    for (int c = 0; c < 3; c++) {
+                        float vertex = geometry->colors && (shader->mode == M3_SHADING_GOURAUD || texture) ? geometry->colors[3*ids[k]+c] : 1;
+                        light_color[j][k][c] = ndl*d[c]*vertex;
+                    }
+                }
+            }
+        }
         /* perspective-correct depth interpolation */
         float inv_w[3] = { 1.0f / clip_w[0], 1.0f / clip_w[1], 1.0f / clip_w[2] };
 
@@ -300,7 +337,26 @@ static void sw_submit(void* backend_ptr, const m3_frame* frame, const m3_draw_it
                 float depth = den > 1e-12f ? num / den : (ndc_z[0] * lw0 + ndc_z[1] * lw1 + ndc_z[2] * lw2);
 
                 int pixel_idx = y * w + x;
-                if (depth < backend->zbuffer[pixel_idx]) {
+                if (depth_only && (depth < -1 || depth > 1)) continue;
+                if (depth < zbuffer[pixel_idx]) {
+                    zbuffer[pixel_idx] = depth;
+                    if (depth_only) continue;
+                    if (shadowed && den > 1e-12f) {
+                        m3_vec3 local = m3_vec3_scale(geometry->positions[i0], lw0*inv_w[0]/den);
+                        local = m3_vec3_add(local, m3_vec3_scale(geometry->positions[i1], lw1*inv_w[1]/den));
+                        local = m3_vec3_add(local, m3_vec3_scale(geometry->positions[i2], lw2*inv_w[2]/den));
+                        m3_vec3 world = m3_mat4_transform_point(draw->model, local);
+                        float* channels[3] = {&cr, &cg, &cb};
+                        for (size_t j = 0; j < frame->lights.directional_count && j < M3_MAX_DIRECTIONAL_LIGHTS; j++) {
+                            m3_shadow_binding* binding = &backend->depth.shadows[j];
+                            if (!binding->target) continue;
+                            /* Binding was prepared (validated + proj*view) when attached. */
+                            float visibility = m3_shadow_visibility_prepared(&binding->prepared,
+                                                                            binding->target->depths, world);
+                            for (int c = 0; c < 3; c++)
+                                *channels[c] -= (1-visibility)*(light_color[j][0][c]*lw0 + light_color[j][1][c]*lw1 + light_color[j][2][c]*lw2);
+                        }
+                    }
                     if (texture && den > 1e-12f) {
                         float a = lw0 * inv_w[0], b = lw1 * inv_w[1], c = lw2 * inv_w[2];
                         float u = (a * geometry->uvs[2*i0] + b * geometry->uvs[2*i1] + c * geometry->uvs[2*i2]) / den;
@@ -309,7 +365,6 @@ static void sw_submit(void* backend_ptr, const m3_frame* frame, const m3_draw_it
                         m3_texture_sample(texture, u, v, rgba);
                         cr *= rgba[0]; cg *= rgba[1]; cb *= rgba[2];
                     }
-                    backend->zbuffer[pixel_idx] = depth;
                     backend->buffer[pixel_idx * 3 + 0] = sw_clamp01(cr);
                     backend->buffer[pixel_idx * 3 + 1] = sw_clamp01(cg);
                     backend->buffer[pixel_idx * 3 + 2] = sw_clamp01(cb);
@@ -325,7 +380,8 @@ static void sw_submit(void* backend_ptr, const m3_frame* frame, const m3_draw_it
 /* ------------------------------------------------------------------ */
 
 static void sw_end_frame(void* backend_ptr, const m3_frame* frame) {
-    (void)backend_ptr;
+    m3_software* backend = backend_ptr;
+    if (backend) backend->depth.in_frame = false;
     (void)frame;
     /* nothing to finalize: the framebuffer is valid for inspection/export */
     (void)0;
@@ -352,6 +408,7 @@ static void* sw_create(void* user, const m3_renderer_caps* caps) {
 static void sw_destroy(void* backend_ptr) {
     m3_software* backend = (m3_software*)backend_ptr;
     if (!backend) return;
+    m3_depth_cleanup(&backend->depth);
     free(backend->buffer);
     free(backend->zbuffer);
     free(backend);
@@ -361,7 +418,7 @@ static bool sw_set_viewport(void* backend_ptr, int32_t x, int32_t y, int32_t w, 
     (void)x; (void)y;
     if (w <= 0 || h <= 0 || w > 8192 || h > 8192) return false;
     m3_software* backend = (m3_software*)backend_ptr;
-    if (!backend) return false;
+    if (!backend || backend->depth.in_frame) return false;
     int n = w * h;
     float* buffer = malloc(sizeof(float) * 3 * n);
     float* zbuffer = malloc(sizeof(float) * n);
@@ -403,7 +460,24 @@ static void sw_destroy_shader(void* backend_ptr, void* shader) {
 /* Interface                                                           */
 /* ------------------------------------------------------------------ */
 
+static void* sw_create_depth_target(void* b, int size) {
+    return b ? m3_depth_create(&((m3_software*)b)->depth, size, true) : NULL;
+}
+static void sw_destroy_depth_target(void* b, void* t) {
+    if (b) m3_depth_destroy(&((m3_software*)b)->depth, t);
+}
+static bool sw_set_depth_target(void* b, void* t) {
+    return b && m3_depth_set(&((m3_software*)b)->depth, t);
+}
+static bool sw_set_shadow(void* b, size_t i, void* t, const m3_shadow_config* c) {
+    return b && m3_depth_shadow(&((m3_software*)b)->depth, i, t, c);
+}
+
 const m3_renderer_interface m3_software_renderer = {
+    .create_depth_target = sw_create_depth_target,
+    .destroy_depth_target = sw_destroy_depth_target,
+    .set_depth_target = sw_set_depth_target,
+    .set_shadow = sw_set_shadow,
     .create = sw_create,
     .destroy = sw_destroy,
     .set_viewport = sw_set_viewport,
@@ -474,4 +548,17 @@ int m3_software_write_ppm(const m3_software* backend, const char* path) {
     }
     fclose(f);
     return 1;
+}
+
+int m3_software_get_depth(const m3_software* b, const void* target, int x, int y, float* depth) {
+    if (!b || !depth) return 0;
+    const m3_depth_target* t = NULL;
+    if (target) {
+        for (t = b->depth.targets; t && t != target; t = t->next) {}
+        if (!t) return 0;
+    }
+    int w = t ? t->size : b->width, h = t ? t->size : b->height;
+    const float* data = t ? t->depths : b->zbuffer;
+    if (!data || x < 0 || y < 0 || x >= w || y >= h) return 0;
+    *depth = data[y*w+x]; return 1;
 }

@@ -2,8 +2,9 @@
  * m3_light.h - Mini3 lighting model
  *
  * Deliberately minimal: a constant ambient tint plus a small fixed set of
- * directional lights. No point lights, no shadows, no PBR — ever (see the
- * project constraints). The whole lighting model travels with the frame.
+ * directional lights. No point lights or PBR. Optional directional shadows
+ * are configured via the renderer (m3_shadow.h), not stored in this struct.
+ * The whole lighting model travels with the frame.
  */
 #ifndef M3_LIGHT_H
 #define M3_LIGHT_H

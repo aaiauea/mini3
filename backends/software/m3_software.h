@@ -37,4 +37,6 @@ size_t      m3_software_nontrivial_pixel_count(const m3_software* backend);
 /* Export the current framebuffer as a P6 (binary) PPM file. 1 on success. */
 int         m3_software_write_ppm(const m3_software* backend, const char* path);
 
+/* Read NDC depth from a dedicated target, or camera depth when target is NULL. */
+int m3_software_get_depth(const m3_software*, const void* target, int x, int y, float* depth);
 #endif /* M3_SOFTWARE_H */

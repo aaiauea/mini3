@@ -2,6 +2,7 @@
  * m3_mock_backend.c - Mini3 mock/test backend (records calls, renders nothing).
  */
 #include "m3_mock_backend.h"
+#include "../common/m3_depth_targets.h"
 #include <stdlib.h>
 #include <string.h>
 
@@ -15,11 +16,18 @@ static void* mock_create(void* user, const m3_renderer_caps *caps) {
     (void)user; (void)caps;
     m3_mock_backend* backend = calloc(1, sizeof(m3_mock_backend));
     if (!backend) return NULL;
+    backend->depth_state = calloc(1, sizeof(m3_depth_state));
+    if (!backend->depth_state) { free(backend); return NULL; }
     backend->submit_record_count = 0;
     return backend;
 }
 
-static void mock_destroy(void* backend) { free(backend); }
+static void mock_destroy(void* backend) {
+    m3_mock_backend* b = backend;
+    if (!b) return;
+    m3_depth_cleanup(b->depth_state);
+    free(b->depth_state); free(b);
+}
 
 static bool mock_set_viewport(void* backend, int32_t x, int32_t y, int32_t w, int32_t h) {
     m3_mock_backend* b = (m3_mock_backend*)backend;
@@ -66,6 +74,11 @@ static void mock_destroy_shader(void* backend, void* shader) {
 static void mock_begin_frame(void* backend, const m3_frame* frame) {
     m3_mock_backend* b = (m3_mock_backend*)backend;
     if (!b || !frame) return;
+    m3_depth_state* s = b->depth_state;
+    if (s->in_frame) return;
+    s->in_frame = true;
+    b->last_depth_target = s->active;
+    if (s->active) b->depth_frame_count++;
     b->begin_frame_count++;
     b->last_frame_draw_count = frame->draw_count;
     b->last_frame_view_xx = frame->view.m[0];
@@ -76,6 +89,7 @@ static void mock_submit(void* backend, const m3_frame* frame, const m3_draw_item
     (void)frame; (void)geometry; (void)shader;
     m3_mock_backend* b = (m3_mock_backend*)backend;
     if (!b || !draw) return;
+    if (((m3_depth_state*)b->depth_state)->active) b->depth_submit_count++;
     b->submit_count++;
     if (b->submit_record_count < 64) {
         b->submits[b->submit_record_count].mesh = draw->mesh;
@@ -91,10 +105,38 @@ static void mock_end_frame(void* backend, const m3_frame* frame) {
     (void)frame;
     m3_mock_backend* b = (m3_mock_backend*)backend;
     if (!b) return;
+    ((m3_depth_state*)b->depth_state)->in_frame = false;
     b->end_frame_count++;
 }
 
+static void* mock_create_depth_target(void* backend, int size) {
+    m3_mock_backend* b = backend;
+    if (!b) return NULL;
+    void* t = m3_depth_create(b->depth_state, size, false);
+    if (t) b->depth_create_count++;
+    return t;
+}
+static void mock_destroy_depth_target(void* backend, void* t) {
+    m3_mock_backend* b = backend;
+    if (!b) return;
+    m3_depth_state* s = b->depth_state;
+    if (!s->in_frame && m3_depth_has(s, t)) b->depth_destroy_count++;
+    m3_depth_destroy(s, t);
+}
+static bool mock_set_depth_target(void* backend, void* t) {
+    m3_mock_backend* b = backend;
+    return b && m3_depth_set(b->depth_state, t);
+}
+static bool mock_set_shadow(void* backend, size_t i, void* t, const m3_shadow_config* c) {
+    m3_mock_backend* b = backend;
+    return b && m3_depth_shadow(b->depth_state, i, t, c);
+}
+
 const m3_renderer_interface m3_mock_renderer = {
+    .create_depth_target = mock_create_depth_target,
+    .destroy_depth_target = mock_destroy_depth_target,
+    .set_depth_target = mock_set_depth_target,
+    .set_shadow = mock_set_shadow,
     .create = mock_create,
     .destroy = mock_destroy,
     .set_viewport = mock_set_viewport,
@@ -116,7 +158,11 @@ void m3_mock_backend_destroy(m3_mock_backend *backend) {
 }
 
 void m3_mock_backend_reset(m3_mock_backend *backend) {
-    if (backend) memset(backend, 0, sizeof(m3_mock_backend));
+    if (backend) {
+        void* state = backend->depth_state;
+        memset(backend, 0, sizeof(m3_mock_backend));
+        backend->depth_state = state;
+    }
 }
 
 m3_mock_backend* m3_mock_backend_from_backend(const m3_renderer_interface *renderer, void *backend) {

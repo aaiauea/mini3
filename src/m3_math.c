@@ -303,3 +303,11 @@ m3_mat4 m3_mat4_look_at(m3_vec3 eye, m3_vec3 center, m3_vec3 up) {
 }
 
 m3_vec3 m3_mat4_translation_of(m3_mat4 m) { return M3_VEC3(m.m[12], m.m[13], m.m[14]); }
+
+/* OpenGL orthographic projection; caller supplies non-degenerate bounds. */
+m3_mat4 m3_mat4_orthographic(float l, float r, float b, float t, float n, float f) {
+    m3_mat4 m = m3_mat4_identity();
+    m.m[0] = 2/(r-l); m.m[5] = 2/(t-b); m.m[10] = -2/(f-n);
+    m.m[12] = -(r+l)/(r-l); m.m[13] = -(t+b)/(t-b); m.m[14] = -(f+n)/(f-n);
+    return m;
+}

@@ -10,8 +10,8 @@ core.
   dependency.
 - **One renderer interface** (`include/mini3/m3_renderer.h`): create/destroy,
   viewport, geometry/shader resources, begin/submit/end frame.
-- **Flat + Gouraud shading only** — no shadows, PBR, post-processing, or
-  physics. Deliberately lightweight.
+- **Flat + Gouraud shading**, optional directional shadow maps with PCF —
+  no PBR, post-processing, or physics. Deliberately lightweight.
 
 ## Quick start
 
@@ -98,7 +98,7 @@ MIT — see `LICENSE`.
 ## Status
 
 Active development. See `docs/ARCHITECTURE.md` for what is deliberately
-excluded (no shadows, PBR, post, physics) and what to build next.
+excluded (PBR, post, physics) and what to build next.
 
 ### Textures and UV mapping
 
@@ -116,3 +116,11 @@ Run `make texture-demo` (or CMake's `texture_native`) to write a textured quad t
 for mesh UVs, raw RGBA creation, assignment, rendering, and explicit cleanup.
 See [architecture and ownership](docs/ARCHITECTURE.md#uvs-and-textures) and
 [WebGL2 setup/testing](docs/WEBGL2_DEMO.md#texture-support).
+
+### Directional shadows
+
+Optional depth-only render targets reuse the existing rasterizer/depth test,
+independently of camera depth. `m3_shadow_config` controls enablement, resolution,
+normalized depth bias, PCF radius (default 3×3), and orthographic light matrices.
+See [API, ownership, backend support and limitations](docs/SHADOWS.md).
+Run `make shadow-demo` to write shadowed/unshadowed views of a cube on a plane.

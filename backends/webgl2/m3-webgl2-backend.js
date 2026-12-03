@@ -36,6 +36,54 @@ export const SHADING = Object.freeze({ FLAT: 'flat', GOURAUD: 'gouraud' });
 /* Shaders (GLSL ES 3.00)                                              */
 /* ================================================================== */
 
+/* Same comparison contract as m3_shadow_visibility: normalized depth bias,
+ * nearest comparison taps, lit outside projection/map, radius 0..4. */
+const SHADOW_FRAGMENT = `
+uniform bool uShadowEnabled;
+uniform highp sampler2D uShadowMap;
+uniform highp mat4 uLightViewProj;
+uniform highp float uShadowBias;
+uniform int uPCFRadius;
+float shadowVisibility(highp vec3 world) {
+    if (!uShadowEnabled) return 1.0;
+    highp vec4 clip = uLightViewProj * vec4(world, 1.0);
+    if (clip.w <= 0.0) return 1.0;
+    highp vec3 p = clip.xyz / clip.w * 0.5 + 0.5;
+    if (any(lessThan(p, vec3(0.0))) || any(greaterThan(p, vec3(1.0)))) return 1.0;
+    ivec2 size = textureSize(uShadowMap, 0);
+    ivec2 center = min(ivec2(floor(p.xy * vec2(size))), size-1);
+    float lit = 0.0;
+    /* Loop bound equals the tap count; out-of-map taps still count as lit. */
+    for (int y = -uPCFRadius; y <= uPCFRadius; y++) for (int x = -uPCFRadius; x <= uPCFRadius; x++) {
+        ivec2 tap = center + ivec2(x,y);
+        if (any(lessThan(tap, ivec2(0))) || any(greaterThanEqual(tap, size))) lit += 1.0;
+        else lit += p.z-uShadowBias <= texelFetch(uShadowMap, tap, 0).r ? 1.0 : 0.0;
+    }
+    float width = float(2*uPCFRadius+1);
+    return lit/(width*width);
+}
+`;
+
+export function shadowConfig(options = {}) {
+    return { enabled: false, resolution: 512, bias: 0.001, pcfRadius: 1,
+        view: mat4Identity(), proj: mat4Identity(), ...options };
+}
+function validShadowConfig(c) {
+    return c && Number.isInteger(c.resolution) && c.resolution >= 1 && c.resolution <= 8192 &&
+        Number.isFinite(c.bias) && c.bias >= 0 && Number.isInteger(c.pcfRadius) && c.pcfRadius >= 0 && c.pcfRadius <= 4 &&
+        [c.view,c.proj].every(m => m && m.length === 16 && Array.from(m).every(v => Number.isFinite(v) && Number.isFinite(Math.fround(v))));
+}
+export function directionalShadow(eye, direction, left, right, bottom, top, near, far, options = {}) {
+    if (!eye || !direction || eye.length !== 3 || direction.length !== 3 ||
+        ![...eye,...direction,left,right,bottom,top,near,far].every(Number.isFinite) ||
+        right <= left || top <= bottom || near < 0 || far <= near || Math.hypot(...direction) < 1e-12)
+        throw new Error('Invalid directional shadow volume');
+    const len = Math.hypot(...direction), d = direction.map(v => v/len);
+    return shadowConfig({...options,
+        view: mat4LookAt(eye, eye.map((v,i) => v-d[i]), Math.abs(d[1]) > 0.99 ? [0,0,1] : [0,1,0]),
+        proj: mat4Orthographic(left,right,bottom,top,near,far)});
+}
+
 const FLAT_VERTEX = `#version 300 es
 layout(location=3) in vec2 aUV;
 out highp vec2 vUV;
@@ -43,7 +91,7 @@ layout(location=0) in vec3 aPos;
 layout(location=1) in vec3 aNormal;
 layout(location=2) in vec3 aColor;
 out vec3 vVertexColor;
-out vec3 vWorldPos;
+out highp vec3 vWorldPos;
 uniform mat4 uModel;
 uniform mat4 uViewProj;
 void main() {
@@ -59,20 +107,21 @@ precision mediump float;
 in highp vec2 vUV;
 uniform sampler2D uTexture;
 uniform bool uTextured;
-in vec3 vWorldPos;
+in highp vec3 vWorldPos;
 in vec3 vVertexColor;
 uniform vec3 uDiffuse;
 uniform vec3 uAmbient;
 uniform vec3 uLightDir;
 uniform vec3 uLightColor;
 out vec4 outColor;
+${SHADOW_FRAGMENT}
 void main() {
     vec3 fdx = dFdx(vWorldPos);
     vec3 fdy = dFdy(vWorldPos);
     vec3 n = normalize(cross(fdx, fdy));
     float d = dot(n, uLightDir);
     vec3 I = uAmbient;
-    if (d > 0.0) I += d * uLightColor;
+    if (d > 0.0) I += d * uLightColor * shadowVisibility(vWorldPos);
     outColor = vec4(uDiffuse * I * (uTextured ? vVertexColor * texture(uTexture, vUV).rgb : vec3(1.0)), 1.0);
 }`;
 
@@ -83,6 +132,8 @@ layout(location=0) in vec3 aPos;
 layout(location=1) in vec3 aNormal;
 layout(location=2) in vec3 aColor;
 out vec3 vColor;
+out vec3 vDirect;
+out highp vec3 vWorldPos;
 uniform mat4 uModel;
 uniform mat4 uViewProj;
 uniform mat4 uNormalMat;
@@ -92,12 +143,15 @@ uniform vec3 uLightDir;
 uniform vec3 uLightColor;
 void main() {
     vUV = aUV;
-    gl_Position = uViewProj * uModel * vec4(aPos, 1.0);
+    vec4 world = uModel * vec4(aPos, 1.0);
+    vWorldPos = world.xyz;
+    gl_Position = uViewProj * world;
     vec3 worldNormal = normalize((uNormalMat * vec4(aNormal, 0.0)).xyz);
     float d = dot(worldNormal, uLightDir);
     vec3 I = uAmbient;
     if (d > 0.0) I += d * uLightColor;
     vColor = uDiffuse * I * aColor;
+    vDirect = uDiffuse * max(d,0.0) * uLightColor * aColor;
 }`;
 
 const GOURAUD_FRAGMENT = `#version 300 es
@@ -106,9 +160,12 @@ in highp vec2 vUV;
 uniform sampler2D uTexture;
 uniform bool uTextured;
 in vec3 vColor;
+in vec3 vDirect;
+in highp vec3 vWorldPos;
 out vec4 outColor;
+${SHADOW_FRAGMENT}
 void main() {
-    outColor = vec4(vColor * (uTextured ? texture(uTexture, vUV).rgb : vec3(1.0)), 1.0);
+    outColor = vec4((vColor - (1.0-shadowVisibility(vWorldPos))*vDirect) * (uTextured ? texture(uTexture, vUV).rgb : vec3(1.0)), 1.0);
 }`;
 
 /* ================================================================== */
@@ -201,6 +258,13 @@ function mat4Perspective(fovDeg, aspect, near, far) {
     return m;
 }
 
+function mat4Orthographic(l,r,b,t,n,f) {
+    const m = mat4Identity();
+    m[0]=2/(r-l); m[5]=2/(t-b); m[10]=-2/(f-n);
+    m[12]=-(r+l)/(r-l); m[13]=-(t+b)/(t-b); m[14]=-(f+n)/(f-n);
+    return m;
+}
+
 function mat4LookAt(eye, target, up) {
     /* right-handed, looking down -z */
     let f = [target[0] - eye[0], target[1] - eye[1], target[2] - eye[2]];
@@ -282,12 +346,17 @@ export class WebGL2Backend {
         this._shaders = {};
         this._geometries = new Set();
         this._textures = new Set();
+        this._depthTargets = new Set();
+        this._depthTarget = null;
+        this._shadows = new Array(4).fill(null);
+        this._inFrame = false;
         this._vaoCounter = 0;
         this._currentProgram = null;
     }
 
     /* --- contract: viewport --- */
     setViewport(x, y, width, height) {
+        if (this._inFrame) return false;
         this.viewport = { x, y, width, height };
         this.gl.viewport(x, y, width, height);
         return true;
@@ -449,6 +518,63 @@ export class WebGL2Backend {
         texture.handle = null;
     }
 
+    /* --- optional renderer-independent depth-target contract --- */
+    createDepthTarget(resolution) {
+        const gl = this.gl;
+        if (this._inFrame || !Number.isInteger(resolution) || resolution < 1 || resolution > 8192 ||
+            resolution > gl.getParameter(gl.MAX_TEXTURE_SIZE)) return null;
+        const handle = gl.createTexture(), framebuffer = gl.createFramebuffer();
+        if (!handle || !framebuffer) {
+            if (handle) gl.deleteTexture(handle);
+            if (framebuffer) gl.deleteFramebuffer(framebuffer);
+            return null;
+        }
+        gl.bindTexture(gl.TEXTURE_2D, handle);
+        gl.texImage2D(gl.TEXTURE_2D,0,gl.DEPTH_COMPONENT24,resolution,resolution,0,gl.DEPTH_COMPONENT,gl.UNSIGNED_INT,null);
+        for (const key of [gl.TEXTURE_MIN_FILTER,gl.TEXTURE_MAG_FILTER]) gl.texParameteri(gl.TEXTURE_2D,key,gl.NEAREST);
+        for (const key of [gl.TEXTURE_WRAP_S,gl.TEXTURE_WRAP_T]) gl.texParameteri(gl.TEXTURE_2D,key,gl.CLAMP_TO_EDGE);
+        gl.bindFramebuffer(gl.FRAMEBUFFER,framebuffer);
+        gl.framebufferTexture2D(gl.FRAMEBUFFER,gl.DEPTH_ATTACHMENT,gl.TEXTURE_2D,handle,0);
+        gl.drawBuffers([gl.NONE]); gl.readBuffer(gl.NONE);
+        const complete = gl.checkFramebufferStatus(gl.FRAMEBUFFER) === gl.FRAMEBUFFER_COMPLETE;
+        // Deterministic empty map even before the first explicit depth pass.
+        if (complete) { gl.depthMask(true); gl.clearDepth(1); gl.clear(gl.DEPTH_BUFFER_BIT); }
+        gl.bindFramebuffer(gl.FRAMEBUFFER,this._depthTarget?.framebuffer || null);
+        gl.bindTexture(gl.TEXTURE_2D,null);
+        const error = gl.getError();
+        if (!complete || error !== gl.NO_ERROR) {
+            gl.deleteTexture(handle); gl.deleteFramebuffer(framebuffer); return null;
+        }
+        const target = {handle,framebuffer,resolution};
+        this._depthTargets.add(target);
+        return target;
+    }
+
+    destroyDepthTarget(target) {
+        if (this._inFrame || !this._depthTargets.delete(target)) return;
+        if (this._depthTarget === target) this.setDepthTarget(null);
+        this._shadows = this._shadows.map(s => s?.target === target ? null : s);
+        this.gl.deleteTexture(target.handle); this.gl.deleteFramebuffer(target.framebuffer);
+    }
+
+    setDepthTarget(target) {
+        if (this._inFrame || (target !== null && !this._depthTargets.has(target))) return false;
+        this._depthTarget = target;
+        this.gl.bindFramebuffer(this.gl.FRAMEBUFFER,target?.framebuffer || null);
+        const v = this.viewport;
+        this.gl.viewport(target ? 0 : v.x,target ? 0 : v.y,target?.resolution || v.width,target?.resolution || v.height);
+        return true;
+    }
+
+    setShadow(lightIndex, target, config) {
+        if (this._inFrame || !Number.isInteger(lightIndex) || lightIndex < 0 || lightIndex >= 4) return false;
+        if (target === null) { this._shadows[lightIndex] = null; return true; }
+        if (!this._depthTargets.has(target) || this._depthTarget === target || !validShadowConfig(config) ||
+            target.resolution !== config.resolution) return false;
+        this._shadows[lightIndex] = {target, config: {...config, view: new Float32Array(config.view), proj: new Float32Array(config.proj)}};
+        return true;
+    }
+
     /* --- contract: shaders --- */
     createShader(mode) {
         if (mode !== SHADING.FLAT && mode !== SHADING.GOURAUD) return null;
@@ -488,6 +614,11 @@ export class WebGL2Backend {
             mode,
             program,
             uniforms: {
+                uShadowEnabled: gl.getUniformLocation(program, 'uShadowEnabled'),
+                uShadowMap: gl.getUniformLocation(program, 'uShadowMap'),
+                uLightViewProj: gl.getUniformLocation(program, 'uLightViewProj'),
+                uShadowBias: gl.getUniformLocation(program, 'uShadowBias'),
+                uPCFRadius: gl.getUniformLocation(program, 'uPCFRadius'),
                 uTexture: gl.getUniformLocation(program, 'uTexture'),
                 uTextured: gl.getUniformLocation(program, 'uTextured'),
                 uModel: gl.getUniformLocation(program, 'uModel'),
@@ -527,13 +658,19 @@ export class WebGL2Backend {
     /* --- contract: frame management --- */
     beginFrame(frame) {
         const gl = this.gl;
-        const v = this.viewport;
-        gl.viewport(v.x, v.y, v.width, v.height);
+        if (this._inFrame) return;
+        this._inFrame = true;
+        const v = this.viewport, t = this._depthTarget;
+        gl.bindFramebuffer(gl.FRAMEBUFFER,t?.framebuffer || null);
+        gl.viewport(t ? 0 : v.x,t ? 0 : v.y,t?.resolution || v.width,t?.resolution || v.height);
+        // No map may be simultaneously attached for writing and sampled.
+        gl.activeTexture(gl.TEXTURE1); gl.bindTexture(gl.TEXTURE_2D,null);
+        gl.depthMask(true); gl.clearDepth(1);
         gl.enable(gl.DEPTH_TEST);
         gl.depthFunc(gl.LESS);
         const c = this.clearColor;
         gl.clearColor(c[0], c[1], c[2], c[3]);
-        gl.clear(gl.COLOR_BUFFER_BIT | gl.DEPTH_BUFFER_BIT);
+        gl.clear((this._depthTarget ? 0 : gl.COLOR_BUFFER_BIT) | gl.DEPTH_BUFFER_BIT);
     }
 
     submit(frame, draw, geometry, shader) {
@@ -564,7 +701,7 @@ export class WebGL2Backend {
         gl.uniform3f(u.uDiffuse, diffuse.x ?? diffuse[0] ?? 1, diffuse.y ?? diffuse[1] ?? 1, diffuse.z ?? diffuse[2] ?? 1);
 
         const texture = draw.material && draw.material.texture;
-        const textured = geometry.hasUVs && this._textures.has(texture);
+        const textured = !this._depthTarget && geometry.hasUVs && this._textures.has(texture);
         gl.activeTexture(gl.TEXTURE0);
         gl.bindTexture(gl.TEXTURE_2D, textured ? texture.handle : null);
         gl.uniform1i(u.uTexture, 0);
@@ -587,6 +724,15 @@ export class WebGL2Backend {
         gl.uniform3f(u.uLightDir, dir[0], dir[1], dir[2]);
         gl.uniform3f(u.uLightColor, col[0], col[1], col[2]);
 
+        // The JS mirror retains its existing first-directional-light lighting model.
+        const shadow = !this._depthTarget && this._shadows[0];
+        const enabled = !!(shadow && shadow.config.enabled);
+        gl.activeTexture(gl.TEXTURE1);
+        gl.bindTexture(gl.TEXTURE_2D,enabled ? shadow.target.handle : null);
+        gl.uniform1i(u.uShadowMap,1); gl.uniform1i(u.uShadowEnabled,enabled ? 1 : 0);
+        gl.uniformMatrix4fv(u.uLightViewProj,false,enabled ? mat4Multiply(shadow.config.proj,shadow.config.view) : mat4Identity());
+        gl.uniform1f(u.uShadowBias,enabled ? shadow.config.bias : 0);
+        gl.uniform1i(u.uPCFRadius,enabled ? shadow.config.pcfRadius : 0);
         gl.drawElements(gl.TRIANGLES, geometry.indexCount, geometry.indexType, 0);
 
         gl.bindVertexArray(null);
@@ -602,9 +748,12 @@ export class WebGL2Backend {
         /* In a browser, the current draw is presented by the compositor each
            frame — nothing to do here; the frame's job is done via begin/submit. */
         void frame;
+        this._inFrame = false;
     }
 
     destroy() {
+        this._inFrame = false;
+        for (const target of [...this._depthTargets]) this.destroyDepthTarget(target);
         for (const shader of Object.values(this._shaders || {})) {
             this.gl.deleteProgram(shader.program);
         }

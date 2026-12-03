@@ -132,3 +132,33 @@ node -e "const fs=require('fs'),z=require('zlib');fs.writeFileSync('.cache/webgl
 tar -xf .cache/webgl-libs/al2023.tar -C .cache/webgl-libs
 LD_LIBRARY_PATH="$PWD/.cache/webgl-libs/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}" make test-webgl2
 ```
+
+### Directional shadows
+
+The JS mirror exposes `shadowConfig`, `directionalShadow`, `createDepthTarget`,
+`setDepthTarget`, `setShadow` and `destroyDepthTarget`. They mirror the C API in
+camelCase (`pcfRadius`), with column-major array matrices. For example:
+
+```js
+const shadow = directionalShadow([3,6,4], [3,6,4], -6,6,-6,6,.1,20,
+    {enabled:true, resolution:512, bias:.008, pcfRadius:1});
+const map = backend.createDepthTarget(shadow.resolution);
+if (!map) throw new Error('Depth targets unavailable');
+backend.setDepthTarget(map);
+const lightFrame = {...frame, view:shadow.view, proj:shadow.proj};
+backend.beginFrame(lightFrame);
+// backend.submit(lightFrame, draw, geometry, shader) for each caster
+backend.endFrame(lightFrame);
+backend.setDepthTarget(null);
+backend.setShadow(0, map, shadow);
+// Render the normal camera frame. Later:
+backend.setShadow(0, null, null);
+backend.destroyDepthTarget(map);
+```
+
+These methods own framebuffer, texture-unit and viewport state, just as the
+existing backend owns context state. Unit 0 is the material texture; unit 1 is
+the shadow map. Depth-target allocation checks FBO completeness and cleans up
+failures. Both shader modes use fragment PCF; ambient remains unshadowed. As with
+existing JS lighting, only directional light zero affects pixels. See
+[the shared shadow contract and scope](SHADOWS.md).

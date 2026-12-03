@@ -32,6 +32,7 @@
 #include "mini3/m3_material.h"
 #include "mini3/m3_light.h"
 #include "mini3/m3_frame.h"
+#include "mini3/m3_shadow.h"
 #include <stdint.h>
 #include <stdbool.h>
 
@@ -71,6 +72,19 @@ typedef struct {
     m3_renderer_begin_frame_fn     begin_frame;
     m3_renderer_submit_fn          submit;
     m3_renderer_end_frame_fn       end_frame;
+    /* Optional extension; NULL callbacks mean unsupported. Targets are owned by
+     * this backend, independent of the camera. Bind only BETWEEN frames.
+     * begin_frame clears the bound target; submit reuses the normal depth path.
+     * NULL selects the camera. Mid-frame mutation fails (destroy is ignored).
+     * Depth-only submit still takes a normal shader. Newly created maps are lit.
+     * Destroy detaches from all lights; destroying an active target restores camera. */
+    void* (*create_depth_target)(void* backend, int resolution);
+    void (*destroy_depth_target)(void* backend, void* target);
+    bool (*set_depth_target)(void* backend, void* target);
+    /* Copies config, borrows target. NULL target disables the light's shadow.
+     * Target resolution must match config. Must not sample the active target. */
+    bool (*set_shadow)(void* backend, size_t light_index, void* target,
+                       const m3_shadow_config* config);
 } m3_renderer_interface;
 
 /* Convenience helpers — runtime code calls the function pointers directly. */
@@ -94,5 +108,11 @@ void  m3_renderer_submit(const m3_renderer_interface *renderer, void *backend,
                          void *geometry, void *shader);
 void  m3_renderer_end_frame(const m3_renderer_interface *renderer, void *backend,
                              const m3_frame *frame);
+
+void* m3_renderer_create_depth_target(const m3_renderer_interface*, void*, int resolution);
+void m3_renderer_destroy_depth_target(const m3_renderer_interface*, void*, void* target);
+bool m3_renderer_set_depth_target(const m3_renderer_interface*, void*, void* target);
+bool m3_renderer_set_shadow(const m3_renderer_interface*, void*, size_t light_index,
+                            void* target, const m3_shadow_config* config);
 
 #endif /* M3_RENDERER_H */
