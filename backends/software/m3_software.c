@@ -171,24 +171,32 @@ static int sw_same_vertex(const sw_vertex* a, const sw_vertex* b) {
     return 1;
 }
 
-/* Attributes are linear along a homogeneous edge, so clipping must create
-   them with the same edge parameter as the clip-space position. */
-static int sw_interpolate_vertex(const sw_vertex* a, const sw_vertex* b, double t,
+/* Clip position and perspective-correct UVs use the homogeneous edge
+   parameter t. Gouraud color is intentionally screen-linear in the rasterizer,
+   so convert t to the projected edge fraction before interpolating it. */
+static int sw_interpolate_vertex(const sw_vertex* a, const sw_vertex* b, double clip_t,
                                  sw_vertex* out) {
-    if (t <= 0.0) {
+    if (clip_t <= 0.0) {
         *out = *a;
         return 1;
     }
-    if (t >= 1.0) {
+    if (clip_t >= 1.0) {
         *out = *b;
         return 1;
     }
     for (int i = 0; i < 4; i++)
-        out->clip[i] = (float)((1.0 - t) * (double)a->clip[i] + t * (double)b->clip[i]);
+        out->clip[i] = (float)((1.0 - clip_t) * (double)a->clip[i] + clip_t * (double)b->clip[i]);
+
+    /* For clip point (1-t)A+tB, screen fraction from A to B is
+       s=t*wB/w(t). Using t for colors would disagree with the rasterizer's
+       affine screen-space Gouraud interpolation whenever endpoint w differs. */
+    if (out->clip[3] == 0.0f) return 0;
+    double screen_t = clip_t * (double)b->clip[3] / (double)out->clip[3];
+    if (!isfinite(screen_t)) return 0;
     for (int i = 0; i < 3; i++)
-        out->color[i] = (float)((1.0 - t) * (double)a->color[i] + t * (double)b->color[i]);
+        out->color[i] = (float)((1.0 - screen_t) * (double)a->color[i] + screen_t * (double)b->color[i]);
     for (int i = 0; i < 2; i++)
-        out->uv[i] = (float)((1.0 - t) * (double)a->uv[i] + t * (double)b->uv[i]);
+        out->uv[i] = (float)((1.0 - clip_t) * (double)a->uv[i] + clip_t * (double)b->uv[i]);
     return sw_vertex_is_finite(out);
 }
 
@@ -224,12 +232,12 @@ static size_t sw_clip_triangle_near(const sw_vertex triangle[3], sw_vertex polyg
         if (inside[previous] != inside[current]) {
             double denominator = distance[previous] - distance[current];
             if (!isfinite(denominator) || denominator == 0.0) return 0;
-            double t = distance[previous] / denominator;
-            if (!isfinite(t)) return 0;
-            if (t < 0.0) t = 0.0;
-            if (t > 1.0) t = 1.0;
+            double clip_t = distance[previous] / denominator;
+            if (!isfinite(clip_t)) return 0;
+            if (clip_t < 0.0) clip_t = 0.0;
+            if (clip_t > 1.0) clip_t = 1.0;
             sw_vertex intersection;
-            if (!sw_interpolate_vertex(&triangle[previous], &triangle[current], t, &intersection)) return 0;
+            if (!sw_interpolate_vertex(&triangle[previous], &triangle[current], clip_t, &intersection)) return 0;
             /* Avoid a tiny round-off excursion back outside the plane. */
             intersection.clip[2] = -intersection.clip[3];
             if (!sw_vertex_is_finite(&intersection) ||

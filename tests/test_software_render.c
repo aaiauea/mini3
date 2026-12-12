@@ -147,6 +147,17 @@ static m3_mesh* make_triangle_mesh(const m3_vec3 positions[3]) {
     return m3_mesh_create(&desc);
 }
 
+static m3_mesh* make_colored_triangle_mesh(const m3_vec3 positions[3], const float colors[9]) {
+    const uint32_t indices[3] = {0, 1, 2};
+    m3_mesh_desc desc = {0};
+    desc.positions = positions;
+    desc.colors = colors;
+    desc.indices = indices;
+    desc.vertex_count = 3;
+    desc.index_count = 3;
+    return m3_mesh_create(&desc);
+}
+
 static m3_mesh* make_textured_triangle_mesh(const m3_vec3 positions[3], const float uvs[6]) {
     const uint32_t indices[3] = {0, 1, 2};
     m3_mesh_desc desc = {0};
@@ -272,6 +283,58 @@ TEST(software_render_near_plane_clips_positive_w_crossing_triangle) {
         CHECK_NEAR(outside[0], 0.03f, 0.0001f);
         CHECK_NEAR(outside[1], 0.03f, 0.0001f);
         CHECK_NEAR(outside[2], 0.04f, 0.0001f);
+        destroy_backend(backend);
+    }
+    m3_material_destroy(material);
+    m3_mesh_destroy(mesh);
+}
+
+TEST(software_render_near_clip_preserves_screen_linear_gouraud_color) {
+    /* The projected corners are (24,72), (72,72), (48,24), while their clip
+       w values are 1, 2, and 0.05. The third vertex is before the near plane.
+       With Gouraud's existing screen-linear convention, colors at retained
+       pixels must still lie on the original projected triangle's color plane. */
+    const m3_vec3 positions[3] = {
+        {-0.5f, -0.5f, -1.0f}, {1.0f, -1.0f, -2.0f}, {0.0f, 0.025f, -0.05f}
+    };
+    const float colors[9] = {
+        1.0f, 0.0f, 0.0f, /* red at projected corner (24,72) */
+        0.0f, 1.0f, 0.0f, /* green at projected corner (72,72) */
+        0.0f, 0.0f, 1.0f  /* blue at projected corner (48,24) */
+    };
+    m3_mesh* mesh = make_colored_triangle_mesh(positions, colors);
+    m3_material* material = m3_material_create(M3_VEC3(1.0f, 1.0f, 1.0f), M3_SHADING_GOURAUD);
+    CHECK(mesh != NULL && material != NULL);
+    if (!mesh || !material) {
+        m3_mesh_destroy(mesh);
+        m3_material_destroy(material);
+        return;
+    }
+
+    const software_test_draw item = {mesh, material};
+    m3_software* backend = render_test_draws(&item, 1, test_projection());
+    CHECK(backend != NULL);
+    if (backend) {
+        const int samples[2][2] = {{47, 52}, {47, 68}};
+        for (int i = 0; i < 2; i++) {
+            int x = samples[i][0], y = samples[i][1];
+            float rgb[3];
+            CHECK(m3_software_get_pixel(backend, x, y, rgb));
+
+            /* For this projected isosceles triangle: lambda_blue=(72-py)/48,
+               lambda_green-lambda_red=(px-48)/24. This is independent of
+               the clipped fan triangulation and gives the expected Gouraud
+               color both near the generated edge (y=52) and deeper inside
+               the retained, formerly unclipped portion (y=68). */
+            double px = (double)x + 0.5, py = (double)y + 0.5;
+            double lambda_blue = (72.0 - py) / 48.0;
+            double green_minus_red = (px - 48.0) / 24.0;
+            double lambda_red = (1.0 - lambda_blue - green_minus_red) * 0.5;
+            double lambda_green = (1.0 - lambda_blue + green_minus_red) * 0.5;
+            CHECK_NEAR(rgb[0], (float)lambda_red, 0.002f);
+            CHECK_NEAR(rgb[1], (float)lambda_green, 0.002f);
+            CHECK_NEAR(rgb[2], (float)lambda_blue, 0.002f);
+        }
         destroy_backend(backend);
     }
     m3_material_destroy(material);
@@ -512,6 +575,7 @@ TEST_MAIN(RUN(software_render_cube_draws), RUN(software_render_rotation_changes_
           RUN(software_render_near_plane_keeps_inside_triangle),
           RUN(software_render_near_plane_clips_crossing_triangle),
           RUN(software_render_near_plane_clips_positive_w_crossing_triangle),
+          RUN(software_render_near_clip_preserves_screen_linear_gouraud_color),
           RUN(software_render_near_plane_rejects_fully_outside_triangle),
           RUN(software_render_near_clip_interpolates_texture_coordinates),
           RUN(software_render_depth_test_overlapping_triangles),
