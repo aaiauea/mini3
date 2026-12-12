@@ -89,6 +89,400 @@ static size_t differing_pixels(m3_software* a, m3_software* b) {
     return diff;
 }
 
+typedef struct {
+    const m3_mesh* mesh;
+    const m3_material* material;
+} software_test_draw;
+
+/* Submit test geometry through the real CPU backend, with a simple camera
+   looking down -Z. The framebuffer and projection are fixed for determinism. */
+static m3_software* render_test_draws(const software_test_draw* items, size_t count,
+                                      m3_mat4 projection) {
+    const m3_renderer_interface* renderer = m3_software_renderer_get_interface();
+    m3_software* backend = (m3_software*)renderer->create(NULL, NULL);
+    if (!backend) return NULL;
+    if (!renderer->set_viewport(backend, 0, 0, REF_W, REF_H)) {
+        renderer->destroy(backend);
+        return NULL;
+    }
+
+    m3_frame frame = {0};
+    frame.view = m3_mat4_identity();
+    frame.proj = projection;
+    m3_lighting_init(&frame.lights);
+    m3_lighting_set_ambient(&frame.lights, M3_VEC3(1.0f, 1.0f, 1.0f));
+    renderer->begin_frame(backend, &frame);
+
+    for (size_t i = 0; i < count; i++) {
+        void* geometry = renderer->create_geometry(backend, items[i].mesh);
+        void* shader = renderer->create_shader(backend, m3_material_shading(items[i].material));
+        if (!geometry || !shader) {
+            renderer->destroy_geometry(backend, geometry);
+            renderer->destroy_shader(backend, shader);
+            renderer->end_frame(backend, &frame);
+            renderer->destroy(backend);
+            return NULL;
+        }
+        m3_draw_item draw = {
+            .mesh = items[i].mesh,
+            .material = items[i].material,
+            .model = m3_mat4_identity(),
+        };
+        renderer->submit(backend, &frame, &draw, geometry, shader);
+        renderer->destroy_geometry(backend, geometry);
+        renderer->destroy_shader(backend, shader);
+    }
+
+    renderer->end_frame(backend, &frame);
+    return backend;
+}
+
+static m3_mesh* make_triangle_mesh(const m3_vec3 positions[3]) {
+    const uint32_t indices[3] = {0, 1, 2};
+    m3_mesh_desc desc = {0};
+    desc.positions = positions;
+    desc.indices = indices;
+    desc.vertex_count = 3;
+    desc.index_count = 3;
+    return m3_mesh_create(&desc);
+}
+
+static m3_mesh* make_colored_triangle_mesh(const m3_vec3 positions[3], const float colors[9]) {
+    const uint32_t indices[3] = {0, 1, 2};
+    m3_mesh_desc desc = {0};
+    desc.positions = positions;
+    desc.colors = colors;
+    desc.indices = indices;
+    desc.vertex_count = 3;
+    desc.index_count = 3;
+    return m3_mesh_create(&desc);
+}
+
+static m3_mesh* make_textured_triangle_mesh(const m3_vec3 positions[3], const float uvs[6]) {
+    const uint32_t indices[3] = {0, 1, 2};
+    m3_mesh_desc desc = {0};
+    desc.positions = positions;
+    desc.uvs = uvs;
+    desc.indices = indices;
+    desc.vertex_count = 3;
+    desc.index_count = 3;
+    return m3_mesh_create_with_uvs(&desc);
+}
+
+/* With a 90-degree vertical FOV and square viewport, local x/y = NDC x/y * d. */
+static m3_mesh* make_triangle_at_depths(const float depths[3], const float ndc_xy[3][2]) {
+    m3_vec3 positions[3];
+    for (int i = 0; i < 3; i++) {
+        positions[i] = M3_VEC3(ndc_xy[i][0] * depths[i],
+                               ndc_xy[i][1] * depths[i], -depths[i]);
+    }
+    return make_triangle_mesh(positions);
+}
+
+static m3_mat4 test_projection(void) {
+    return m3_mat4_perspective(90.0f, 1.0f, 0.1f, 10.0f);
+}
+
+TEST(software_render_near_plane_keeps_inside_triangle) {
+    const m3_vec3 positions[3] = {
+        {-0.5f, -0.5f, -1.0f}, {0.5f, -0.5f, -1.0f}, {0.0f, 0.5f, -1.0f}
+    };
+    m3_mesh* mesh = make_triangle_mesh(positions);
+    m3_material* material = m3_material_create(M3_VEC3(1.0f, 0.0f, 0.0f), M3_SHADING_FLAT);
+    CHECK(mesh != NULL && material != NULL);
+    if (!mesh || !material) {
+        m3_mesh_destroy(mesh);
+        m3_material_destroy(material);
+        return;
+    }
+    const software_test_draw item = {mesh, material};
+    m3_software* backend = render_test_draws(&item, 1, test_projection());
+    CHECK(backend != NULL);
+    if (backend) {
+        float rgb[3];
+        CHECK(m3_software_nontrivial_pixel_count(backend) > 0);
+        CHECK(m3_software_get_pixel(backend, REF_W / 2, REF_H / 2, rgb));
+        CHECK(rgb[0] > 0.9f && rgb[1] < 0.1f && rgb[2] < 0.1f);
+        destroy_backend(backend);
+    }
+    m3_material_destroy(material);
+    m3_mesh_destroy(mesh);
+}
+
+TEST(software_render_near_plane_clips_crossing_triangle) {
+    /* The third vertex is on the eye plane (clip w == 0), outside the near
+       half-space. The two visible edges must be cut at z_clip = -w_clip
+       before any perspective division. */
+    const m3_vec3 positions[3] = {
+        {-0.5f, -0.5f, -1.0f}, {0.5f, -0.5f, -1.0f}, {0.1f, 0.2f, 0.0f}
+    };
+    m3_mesh* mesh = make_triangle_mesh(positions);
+    m3_material* material = m3_material_create(M3_VEC3(1.0f, 0.0f, 0.0f), M3_SHADING_FLAT);
+    CHECK(mesh != NULL && material != NULL);
+    if (!mesh || !material) {
+        m3_mesh_destroy(mesh);
+        m3_material_destroy(material);
+        return;
+    }
+    const software_test_draw item = {mesh, material};
+    m3_software* backend = render_test_draws(&item, 1, test_projection());
+    CHECK(backend != NULL);
+    if (backend) {
+        float inside[3], outside[3];
+        CHECK(m3_software_nontrivial_pixel_count(backend) > 0);
+        CHECK(m3_software_get_pixel(backend, REF_W / 2, 60, inside));
+        CHECK(inside[0] > 0.9f && inside[1] < 0.1f && inside[2] < 0.1f);
+        /* The clipped trapezoid ends above this pixel; the w==0 input vertex
+           must never be perspective-divided into invalid screen coordinates. */
+        CHECK(m3_software_get_pixel(backend, REF_W / 2, 80, outside));
+        CHECK_NEAR(outside[0], 0.03f, 0.0001f);
+        CHECK_NEAR(outside[1], 0.03f, 0.0001f);
+        CHECK_NEAR(outside[2], 0.04f, 0.0001f);
+        int w, h;
+        m3_software_viewport_size(backend, &w, &h);
+        int finite_frame = 1;
+        for (int y = 0; y < h; y++) {
+            for (int x = 0; x < w; x++) {
+                float rgb[3];
+                if (!m3_software_get_pixel(backend, x, y, rgb) ||
+                    !isfinite(rgb[0]) || !isfinite(rgb[1]) || !isfinite(rgb[2]))
+                    finite_frame = 0;
+            }
+        }
+        CHECK(finite_frame);
+        destroy_backend(backend);
+    }
+    m3_material_destroy(material);
+    m3_mesh_destroy(mesh);
+}
+
+TEST(software_render_near_plane_clips_positive_w_crossing_triangle) {
+    /* This vertex has positive w but is still in front of the near plane.
+       Clipping trims the visible triangle to y >= about 60 pixels; merely
+       checking w or projecting it uncut would fill the clear pixel at y=52. */
+    const m3_vec3 positions[3] = {
+        {-0.5f, -0.5f, -1.0f}, {0.5f, -0.5f, -1.0f}, {0.0f, 0.0f, -0.05f}
+    };
+    m3_mesh* mesh = make_triangle_mesh(positions);
+    m3_material* material = m3_material_create(M3_VEC3(0.0f, 1.0f, 0.0f), M3_SHADING_FLAT);
+    CHECK(mesh != NULL && material != NULL);
+    if (!mesh || !material) {
+        m3_mesh_destroy(mesh);
+        m3_material_destroy(material);
+        return;
+    }
+    const software_test_draw item = {mesh, material};
+    m3_software* backend = render_test_draws(&item, 1, test_projection());
+    CHECK(backend != NULL);
+    if (backend) {
+        float inside[3], outside[3];
+        CHECK(m3_software_nontrivial_pixel_count(backend) > 0);
+        CHECK(m3_software_get_pixel(backend, REF_W / 2, 66, inside));
+        CHECK(inside[1] > 0.9f && inside[0] < 0.1f && inside[2] < 0.1f);
+        CHECK(m3_software_get_pixel(backend, REF_W / 2, 52, outside));
+        CHECK_NEAR(outside[0], 0.03f, 0.0001f);
+        CHECK_NEAR(outside[1], 0.03f, 0.0001f);
+        CHECK_NEAR(outside[2], 0.04f, 0.0001f);
+        destroy_backend(backend);
+    }
+    m3_material_destroy(material);
+    m3_mesh_destroy(mesh);
+}
+
+TEST(software_render_near_clip_preserves_screen_linear_gouraud_color) {
+    /* The projected corners are (24,72), (72,72), (48,24), while their clip
+       w values are 1, 2, and 0.05. The third vertex is before the near plane.
+       With Gouraud's existing screen-linear convention, colors at retained
+       pixels must still lie on the original projected triangle's color plane. */
+    const m3_vec3 positions[3] = {
+        {-0.5f, -0.5f, -1.0f}, {1.0f, -1.0f, -2.0f}, {0.0f, 0.025f, -0.05f}
+    };
+    const float colors[9] = {
+        1.0f, 0.0f, 0.0f, /* red at projected corner (24,72) */
+        0.0f, 1.0f, 0.0f, /* green at projected corner (72,72) */
+        0.0f, 0.0f, 1.0f  /* blue at projected corner (48,24) */
+    };
+    m3_mesh* mesh = make_colored_triangle_mesh(positions, colors);
+    m3_material* material = m3_material_create(M3_VEC3(1.0f, 1.0f, 1.0f), M3_SHADING_GOURAUD);
+    CHECK(mesh != NULL && material != NULL);
+    if (!mesh || !material) {
+        m3_mesh_destroy(mesh);
+        m3_material_destroy(material);
+        return;
+    }
+
+    const software_test_draw item = {mesh, material};
+    m3_software* backend = render_test_draws(&item, 1, test_projection());
+    CHECK(backend != NULL);
+    if (backend) {
+        const int samples[2][2] = {{47, 52}, {47, 68}};
+        for (int i = 0; i < 2; i++) {
+            int x = samples[i][0], y = samples[i][1];
+            float rgb[3];
+            CHECK(m3_software_get_pixel(backend, x, y, rgb));
+
+            /* For this projected isosceles triangle: lambda_blue=(72-py)/48,
+               lambda_green-lambda_red=(px-48)/24. This is independent of
+               the clipped fan triangulation and gives the expected Gouraud
+               color both near the generated edge (y=52) and deeper inside
+               the retained, formerly unclipped portion (y=68). */
+            double px = (double)x + 0.5, py = (double)y + 0.5;
+            double lambda_blue = (72.0 - py) / 48.0;
+            double green_minus_red = (px - 48.0) / 24.0;
+            double lambda_red = (1.0 - lambda_blue - green_minus_red) * 0.5;
+            double lambda_green = (1.0 - lambda_blue + green_minus_red) * 0.5;
+            CHECK_NEAR(rgb[0], (float)lambda_red, 0.002f);
+            CHECK_NEAR(rgb[1], (float)lambda_green, 0.002f);
+            CHECK_NEAR(rgb[2], (float)lambda_blue, 0.002f);
+        }
+        destroy_backend(backend);
+    }
+    m3_material_destroy(material);
+    m3_mesh_destroy(mesh);
+}
+
+TEST(software_render_near_plane_rejects_fully_outside_triangle) {
+    /* Positive w is not enough: all vertices are closer than the near plane. */
+    const m3_vec3 positions[3] = {
+        {-0.05f, -0.05f, -0.05f}, {0.05f, -0.05f, -0.05f}, {0.0f, 0.05f, -0.05f}
+    };
+    m3_mesh* mesh = make_triangle_mesh(positions);
+    m3_material* material = m3_material_create(M3_VEC3(1.0f, 0.0f, 0.0f), M3_SHADING_FLAT);
+    CHECK(mesh != NULL && material != NULL);
+    if (!mesh || !material) {
+        m3_mesh_destroy(mesh);
+        m3_material_destroy(material);
+        return;
+    }
+    const software_test_draw item = {mesh, material};
+    m3_software* backend = render_test_draws(&item, 1, test_projection());
+    CHECK(backend != NULL);
+    if (backend) {
+        CHECK(m3_software_nontrivial_pixel_count(backend) == 0);
+        destroy_backend(backend);
+    }
+    m3_material_destroy(material);
+    m3_mesh_destroy(mesh);
+}
+
+TEST(software_render_near_clip_interpolates_texture_coordinates) {
+    const m3_vec3 positions[3] = {
+        {-0.5f, -0.5f, -1.0f}, {0.5f, -0.5f, -1.0f}, {0.0f, 0.0f, 0.05f}
+    };
+    const float uvs[6] = {0.0f, 0.5f, 1.0f, 0.5f, 0.5f, 0.5f};
+    const uint8_t texels[6] = {255, 0, 0, 0, 255, 0}; /* red then green */
+    m3_texture* texture = m3_texture_create(&(m3_texture_desc){
+        .pixels = texels, .width = 2, .height = 1, .format = M3_TEXTURE_RGB8
+    });
+    m3_mesh* mesh = make_textured_triangle_mesh(positions, uvs);
+    m3_material* material = m3_material_create(M3_VEC3(1.0f, 1.0f, 1.0f), M3_SHADING_FLAT);
+    CHECK(texture != NULL && mesh != NULL && material != NULL);
+    if (!texture || !mesh || !material) {
+        m3_texture_destroy(texture);
+        m3_mesh_destroy(mesh);
+        m3_material_destroy(material);
+        return;
+    }
+    m3_texture_set_wrap(texture, M3_TEXTURE_WRAP_CLAMP);
+    m3_material_set_texture(material, texture);
+    const software_test_draw item = {mesh, material};
+    m3_software* backend = render_test_draws(&item, 1, test_projection());
+    CHECK(backend != NULL);
+    if (backend) {
+        float rgb[3];
+        /* At this clipped-polygon sample, perspective-correct u is just above
+           0.5, so nearest filtering must select the green texel. */
+        CHECK(m3_software_get_pixel(backend, 56, 77, rgb));
+        CHECK(rgb[1] > 0.9f && rgb[0] < 0.1f);
+        destroy_backend(backend);
+    }
+    m3_material_destroy(material);
+    m3_mesh_destroy(mesh);
+    m3_texture_destroy(texture);
+}
+
+TEST(software_render_depth_test_overlapping_triangles) {
+    const float ndc_xy[3][2] = {{-0.5f, -0.5f}, {0.5f, -0.5f}, {0.0f, 0.5f}};
+    const float near_depths[3] = {1.0f, 1.0f, 1.0f};
+    const float far_depths[3] = {2.0f, 2.0f, 2.0f};
+    m3_mesh* near_mesh = make_triangle_at_depths(near_depths, ndc_xy);
+    m3_mesh* far_mesh = make_triangle_at_depths(far_depths, ndc_xy);
+    m3_material* near_material = m3_material_create(M3_VEC3(1.0f, 0.0f, 0.0f), M3_SHADING_FLAT);
+    m3_material* far_material = m3_material_create(M3_VEC3(0.0f, 0.0f, 1.0f), M3_SHADING_FLAT);
+    CHECK(near_mesh != NULL && far_mesh != NULL && near_material != NULL && far_material != NULL);
+    if (!near_mesh || !far_mesh || !near_material || !far_material) {
+        m3_mesh_destroy(near_mesh);
+        m3_mesh_destroy(far_mesh);
+        m3_material_destroy(near_material);
+        m3_material_destroy(far_material);
+        return;
+    }
+
+    const software_test_draw far_then_near[2] = {
+        {far_mesh, far_material}, {near_mesh, near_material}
+    };
+    const software_test_draw near_then_far[2] = {
+        {near_mesh, near_material}, {far_mesh, far_material}
+    };
+    m3_software* a = render_test_draws(far_then_near, 2, test_projection());
+    m3_software* b = render_test_draws(near_then_far, 2, test_projection());
+    CHECK(a != NULL && b != NULL);
+    if (a && b) {
+        float a_rgb[3], b_rgb[3];
+        CHECK(m3_software_get_pixel(a, REF_W / 2, REF_H / 2, a_rgb));
+        CHECK(m3_software_get_pixel(b, REF_W / 2, REF_H / 2, b_rgb));
+        CHECK(a_rgb[0] > 0.9f && a_rgb[2] < 0.1f);
+        CHECK(b_rgb[0] > 0.9f && b_rgb[2] < 0.1f);
+    }
+    destroy_backend(a);
+    destroy_backend(b);
+    m3_material_destroy(near_material);
+    m3_material_destroy(far_material);
+    m3_mesh_destroy(near_mesh);
+    m3_mesh_destroy(far_mesh);
+}
+
+TEST(software_render_perspective_depth_is_screen_linear) {
+    /* All vertices share this projected footprint, but lie at distances 1, 2,
+       and 4. Near the center pixel, affine NDC depth is about 0.903. A
+       constant-depth triangle at 1.5 (NDC about 0.886) must therefore win
+       there. Applying perspective correction to the already-divided NDC
+       values yields about 0.869 and incorrectly lets the varying-depth
+       triangle win instead. */
+    const float ndc_xy[3][2] = {{-0.6f, -0.3f}, {0.6f, -0.3f}, {0.0f, 0.6f}};
+    const float varying_depths[3] = {1.0f, 2.0f, 4.0f};
+    const float constant_depths[3] = {1.5f, 1.5f, 1.5f};
+    m3_mesh* varying_mesh = make_triangle_at_depths(varying_depths, ndc_xy);
+    m3_mesh* constant_mesh = make_triangle_at_depths(constant_depths, ndc_xy);
+    m3_material* varying_material = m3_material_create(M3_VEC3(0.0f, 0.0f, 1.0f), M3_SHADING_FLAT);
+    m3_material* constant_material = m3_material_create(M3_VEC3(1.0f, 0.0f, 0.0f), M3_SHADING_FLAT);
+    CHECK(varying_mesh != NULL && constant_mesh != NULL &&
+          varying_material != NULL && constant_material != NULL);
+    if (!varying_mesh || !constant_mesh || !varying_material || !constant_material) {
+        m3_mesh_destroy(varying_mesh);
+        m3_mesh_destroy(constant_mesh);
+        m3_material_destroy(varying_material);
+        m3_material_destroy(constant_material);
+        return;
+    }
+
+    const software_test_draw items[2] = {
+        {varying_mesh, varying_material}, {constant_mesh, constant_material}
+    };
+    m3_software* backend = render_test_draws(items, 2, test_projection());
+    CHECK(backend != NULL);
+    if (backend) {
+        float rgb[3];
+        CHECK(m3_software_get_pixel(backend, REF_W / 2 - 1, REF_H / 2 - 1, rgb));
+        CHECK(rgb[0] > 0.9f && rgb[2] < 0.1f);
+        destroy_backend(backend);
+    }
+    m3_material_destroy(varying_material);
+    m3_material_destroy(constant_material);
+    m3_mesh_destroy(varying_mesh);
+    m3_mesh_destroy(constant_mesh);
+}
+
 TEST(software_render_cube_draws) {
     m3_software* backend = render_cube(0.0f, M3_SHADING_FLAT);
     CHECK(backend != NULL);
@@ -177,4 +571,12 @@ TEST(software_render_ppm_export) {
 
 TEST_MAIN(RUN(software_render_cube_draws), RUN(software_render_rotation_changes_frame),
           RUN(software_render_flat_vs_gouraud), RUN(software_render_lit_vs_sky),
-          RUN(software_render_ppm_export));
+          RUN(software_render_ppm_export),
+          RUN(software_render_near_plane_keeps_inside_triangle),
+          RUN(software_render_near_plane_clips_crossing_triangle),
+          RUN(software_render_near_plane_clips_positive_w_crossing_triangle),
+          RUN(software_render_near_clip_preserves_screen_linear_gouraud_color),
+          RUN(software_render_near_plane_rejects_fully_outside_triangle),
+          RUN(software_render_near_clip_interpolates_texture_coordinates),
+          RUN(software_render_depth_test_overlapping_triangles),
+          RUN(software_render_perspective_depth_is_screen_linear));
