@@ -7,7 +7,7 @@
  *   shading, rasterization with z-buffer
  *
  * Limitations (deliberate, for a reference backend):
- *   - no backface culling; near is clipped, side bounds screen-clamped, far is not clipped
+ *   - no backface culling
  *   - no depth test precision beyond float32
  *   - fixed coordinate space: clip -> ndc -> screen (OpenGL-style, ndc z in [-1,1])
  */
@@ -200,52 +200,105 @@ static int sw_interpolate_vertex(const sw_vertex* a, const sw_vertex* b, double 
     return sw_vertex_is_finite(out);
 }
 
-static int sw_clip_append(sw_vertex polygon[4], size_t* count, const sw_vertex* vertex) {
+/* A convex triangle clipped by one half-space gains at most one vertex.
+   Thus three initial vertices plus six clip planes require at most nine. */
+#define SW_CLIP_MAX_VERTICES (3 + 6)
+
+typedef enum {
+    SW_CLIP_LEFT,
+    SW_CLIP_RIGHT,
+    SW_CLIP_BOTTOM,
+    SW_CLIP_TOP,
+    SW_CLIP_NEAR,
+    SW_CLIP_FAR
+} sw_clip_plane;
+
+static double sw_clip_distance(const sw_vertex* vertex, sw_clip_plane plane) {
+    const double x = vertex->clip[0], y = vertex->clip[1];
+    const double z = vertex->clip[2], w = vertex->clip[3];
+    switch (plane) {
+        case SW_CLIP_LEFT:   return x + w;
+        case SW_CLIP_RIGHT:  return w - x;
+        case SW_CLIP_BOTTOM: return y + w;
+        case SW_CLIP_TOP:    return w - y;
+        case SW_CLIP_NEAR:   return z + w;
+        case SW_CLIP_FAR:    return w - z;
+    }
+    return -1.0;
+}
+
+static void sw_clip_snap_to_plane(sw_vertex* vertex, sw_clip_plane plane) {
+    /* Make generated vertices exactly satisfy the active plane, avoiding
+       round-off excursions that could reappear in later clipping passes. */
+    switch (plane) {
+        case SW_CLIP_LEFT:   vertex->clip[0] = -vertex->clip[3]; break;
+        case SW_CLIP_RIGHT:  vertex->clip[0] =  vertex->clip[3]; break;
+        case SW_CLIP_BOTTOM: vertex->clip[1] = -vertex->clip[3]; break;
+        case SW_CLIP_TOP:    vertex->clip[1] =  vertex->clip[3]; break;
+        case SW_CLIP_NEAR:   vertex->clip[2] = -vertex->clip[3]; break;
+        case SW_CLIP_FAR:    vertex->clip[2] =  vertex->clip[3]; break;
+    }
+}
+
+static int sw_clip_append(sw_vertex polygon[SW_CLIP_MAX_VERTICES], size_t* count,
+                          const sw_vertex* vertex) {
     if (*count > 0 && sw_same_vertex(&polygon[*count - 1], vertex)) return 1;
-    if (*count >= 4) return 0;
+    if (*count >= SW_CLIP_MAX_VERTICES) return 0;
     polygon[(*count)++] = *vertex;
     return 1;
 }
 
-/* Clip a triangle to OpenGL's near half-space z_clip + w_clip >= 0.
-   Sutherland-Hodgman produces at most a quad; the caller triangulates it. */
-static size_t sw_clip_triangle_near(const sw_vertex triangle[3], sw_vertex polygon[4]) {
-    double distance[3];
-    int inside[3];
-    int inside_count = 0;
-    for (int i = 0; i < 3; i++) {
-        if (!isfinite(triangle[i].clip[2]) || !isfinite(triangle[i].clip[3])) return 0;
-        distance[i] = (double)triangle[i].clip[2] + (double)triangle[i].clip[3];
-        if (!isfinite(distance[i])) return 0;
-        inside[i] = distance[i] >= 0.0;
-        inside_count += inside[i];
-    }
-    if (inside_count == 3) {
-        memcpy(polygon, triangle, sizeof(sw_vertex) * 3);
-        return 3;
-    }
-    if (inside_count == 0) return 0;
+/* One Sutherland-Hodgman pass. Positions and UVs use the homogeneous edge
+   parameter; Gouraud colors are converted to the projected edge parameter by
+   sw_interpolate_vertex to preserve the renderer's screen-linear convention. */
+static size_t sw_clip_polygon_plane(const sw_vertex* input, size_t input_count,
+                                    sw_vertex output[SW_CLIP_MAX_VERTICES],
+                                    sw_clip_plane plane) {
+    if (input_count == 0) return 0;
+    size_t output_count = 0;
+    size_t previous = input_count - 1;
+    double previous_distance = sw_clip_distance(&input[previous], plane);
+    if (!isfinite(previous_distance)) return 0;
+    int previous_inside = previous_distance >= 0.0;
 
-    size_t count = 0;
-    for (int current = 0; current < 3; current++) {
-        int previous = (current + 2) % 3;
-        if (inside[previous] != inside[current]) {
-            double denominator = distance[previous] - distance[current];
+    for (size_t current = 0; current < input_count; current++) {
+        double current_distance = sw_clip_distance(&input[current], plane);
+        if (!isfinite(current_distance)) return 0;
+        int current_inside = current_distance >= 0.0;
+        if (previous_inside != current_inside) {
+            double denominator = previous_distance - current_distance;
             if (!isfinite(denominator) || denominator == 0.0) return 0;
-            double clip_t = distance[previous] / denominator;
+            double clip_t = previous_distance / denominator;
             if (!isfinite(clip_t)) return 0;
             if (clip_t < 0.0) clip_t = 0.0;
             if (clip_t > 1.0) clip_t = 1.0;
             sw_vertex intersection;
-            if (!sw_interpolate_vertex(&triangle[previous], &triangle[current], clip_t, &intersection)) return 0;
-            /* Avoid a tiny round-off excursion back outside the plane. */
-            intersection.clip[2] = -intersection.clip[3];
+            if (!sw_interpolate_vertex(&input[previous], &input[current], clip_t,
+                                       &intersection)) return 0;
+            sw_clip_snap_to_plane(&intersection, plane);
             if (!sw_vertex_is_finite(&intersection) ||
-                !sw_clip_append(polygon, &count, &intersection)) return 0;
+                !sw_clip_append(output, &output_count, &intersection)) return 0;
         }
-        if (inside[current] && !sw_clip_append(polygon, &count, &triangle[current])) return 0;
+        if (current_inside &&
+            !sw_clip_append(output, &output_count, &input[current])) return 0;
+        previous = current;
+        previous_distance = current_distance;
+        previous_inside = current_inside;
     }
-    if (count > 1 && sw_same_vertex(&polygon[0], &polygon[count - 1])) count--;
+    if (output_count > 1 && sw_same_vertex(&output[0], &output[output_count - 1]))
+        output_count--;
+    return output_count;
+}
+
+static size_t sw_clip_triangle(const sw_vertex triangle[3],
+                               sw_vertex polygon[SW_CLIP_MAX_VERTICES]) {
+    sw_vertex scratch[SW_CLIP_MAX_VERTICES];
+    memcpy(polygon, triangle, sizeof(sw_vertex) * 3);
+    size_t count = 3;
+    for (int plane = SW_CLIP_LEFT; plane <= SW_CLIP_FAR && count; plane++) {
+        count = sw_clip_polygon_plane(polygon, count, scratch, (sw_clip_plane)plane);
+        memcpy(polygon, scratch, sizeof(sw_vertex) * count);
+    }
     return count;
 }
 
@@ -449,12 +502,11 @@ static void sw_submit(void* backend_ptr, const m3_frame* frame, const m3_draw_it
             }
         }
 
-        sw_vertex polygon[4];
-        size_t polygon_count = sw_clip_triangle_near(triangle, polygon);
+        sw_vertex polygon[SW_CLIP_MAX_VERTICES];
+        size_t polygon_count = sw_clip_triangle(triangle, polygon);
         if (polygon_count < 3) continue;
 
-        /* A triangle clipped by one plane is either a triangle or a quad. A
-           fan from vertex zero covers either polygon without overlap gaps. */
+        /* The clipped convex polygon is triangulated as a fan. */
         for (size_t i = 1; i + 1 < polygon_count; i++) {
             sw_vertex clipped_triangle[3] = {polygon[0], polygon[i], polygon[i + 1]};
             sw_rasterize_triangle(backend, width, height, texture, clipped_triangle);

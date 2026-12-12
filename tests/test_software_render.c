@@ -401,6 +401,234 @@ TEST(software_render_near_clip_interpolates_texture_coordinates) {
     m3_texture_destroy(texture);
 }
 
+TEST(software_render_homogeneous_side_plane_clipping) {
+    /* Identity clip transform makes the six homogeneous boundaries explicit. */
+    const m3_vec3 triangles[4][3] = {
+        {{-2.0f, 0.0f, 0.0f}, {0.7f, -0.8f, 0.0f}, {0.7f, 0.8f, 0.0f}},
+        {{ 2.0f, 0.0f, 0.0f}, {-0.7f, 0.8f, 0.0f}, {-0.7f, -0.8f, 0.0f}},
+        {{0.0f,  2.0f, 0.0f}, {-0.8f, -0.7f, 0.0f}, {0.8f, -0.7f, 0.0f}},
+        {{0.0f, -2.0f, 0.0f}, {0.8f, 0.7f, 0.0f}, {-0.8f, 0.7f, 0.0f}}
+    };
+    const int samples[4][2] = {{2, 48}, {93, 48}, {48, 2}, {48, 93}};
+    m3_material* material = m3_material_create(M3_VEC3(1.0f, 0.0f, 0.0f), M3_SHADING_FLAT);
+    CHECK(material != NULL);
+    if (!material) return;
+    for (int i = 0; i < 4; i++) {
+        m3_mesh* mesh = make_triangle_mesh(triangles[i]);
+        CHECK(mesh != NULL);
+        if (!mesh) continue;
+        software_test_draw item = {mesh, material};
+        m3_software* backend = render_test_draws(&item, 1, m3_mat4_identity());
+        CHECK(backend != NULL);
+        if (backend) {
+            float rgb[3];
+            CHECK(m3_software_get_pixel(backend, samples[i][0], samples[i][1], rgb));
+            CHECK(rgb[0] > 0.9f && rgb[1] < 0.1f);
+            destroy_backend(backend);
+        }
+        m3_mesh_destroy(mesh);
+    }
+    m3_material_destroy(material);
+}
+
+TEST(software_render_homogeneous_rejects_all_six_outside_planes) {
+    const m3_vec3 triangles[6][3] = {
+        {{-3.0f, -0.2f, 0.0f}, {-2.0f, 0.5f, 0.0f}, {-2.0f, -0.5f, 0.0f}},
+        {{ 2.0f, -0.2f, 0.0f}, { 3.0f, 0.5f, 0.0f}, { 2.0f, -0.5f, 0.0f}},
+        {{-0.2f, -3.0f, 0.0f}, { 0.5f, -2.0f, 0.0f}, {-0.5f, -2.0f, 0.0f}},
+        {{-0.2f,  2.0f, 0.0f}, { 0.5f,  3.0f, 0.0f}, {-0.5f,  2.0f, 0.0f}},
+        {{-0.2f, -0.2f, -3.0f}, {0.5f, -0.2f, -2.0f}, {-0.5f, 0.2f, -2.0f}},
+        {{-0.2f, -0.2f,  2.0f}, {0.5f, -0.2f,  3.0f}, {-0.5f, 0.2f,  2.0f}}
+    };
+    m3_material* material = m3_material_create(M3_VEC3(1.0f, 0.0f, 0.0f), M3_SHADING_FLAT);
+    CHECK(material != NULL);
+    if (!material) return;
+    for (int i = 0; i < 6; i++) {
+        m3_mesh* mesh = make_triangle_mesh(triangles[i]);
+        CHECK(mesh != NULL);
+        if (!mesh) continue;
+        software_test_draw item = {mesh, material};
+        m3_software* backend = render_test_draws(&item, 1, m3_mat4_identity());
+        CHECK(backend != NULL);
+        if (backend) {
+            CHECK(m3_software_nontrivial_pixel_count(backend) == 0);
+            destroy_backend(backend);
+        }
+        m3_mesh_destroy(mesh);
+    }
+    m3_material_destroy(material);
+}
+
+TEST(software_render_homogeneous_clip_handles_multi_plane_polygon) {
+    /* This triangle crosses all four side planes; clipping yields a six-vertex
+       convex polygon, not a triangle or quad. Fan triangulation must cover it. */
+    const m3_vec3 positions[3] = {
+        {-0.02664584f,  1.47269368f, 0.0f},
+        {-1.27052178f, -1.33444187f, 0.0f},
+        { 2.64660821f, -1.19219642f, 0.0f}
+    };
+    m3_mesh* mesh = make_triangle_mesh(positions);
+    m3_material* material = m3_material_create(M3_VEC3(0.0f, 1.0f, 0.0f), M3_SHADING_FLAT);
+    CHECK(mesh != NULL && material != NULL);
+    if (!mesh || !material) {
+        m3_mesh_destroy(mesh);
+        m3_material_destroy(material);
+        return;
+    }
+    software_test_draw item = {mesh, material};
+    m3_software* backend = render_test_draws(&item, 1, m3_mat4_identity());
+    CHECK(backend != NULL);
+    if (backend) {
+        CHECK(m3_software_nontrivial_pixel_count(backend) > 7000);
+        for (int y = 0; y < REF_H; y++) {
+            for (int x = 0; x < REF_W; x++) {
+                float rgb[3];
+                CHECK(m3_software_get_pixel(backend, x, y, rgb));
+                CHECK(isfinite(rgb[0]) && isfinite(rgb[1]) && isfinite(rgb[2]));
+            }
+        }
+        destroy_backend(backend);
+    }
+    m3_material_destroy(material);
+    m3_mesh_destroy(mesh);
+}
+
+TEST(software_render_far_plane_clips_crossing_triangle) {
+    const m3_vec3 positions[3] = {
+        {-0.8f, -0.8f, 0.0f}, {0.8f, -0.8f, 0.0f}, {0.0f, 0.8f, 2.0f}
+    };
+    m3_mesh* mesh = make_triangle_mesh(positions);
+    m3_material* material = m3_material_create(M3_VEC3(0.0f, 0.0f, 1.0f), M3_SHADING_FLAT);
+    CHECK(mesh != NULL && material != NULL);
+    if (!mesh || !material) {
+        m3_mesh_destroy(mesh);
+        m3_material_destroy(material);
+        return;
+    }
+    software_test_draw item = {mesh, material};
+    m3_software* backend = render_test_draws(&item, 1, m3_mat4_identity());
+    CHECK(backend != NULL);
+    if (backend) {
+        float retained[3], beyond_far_edge[3];
+        CHECK(m3_software_get_pixel(backend, 48, 58, retained));
+        CHECK(retained[2] > 0.9f);
+        CHECK(m3_software_get_pixel(backend, 48, 20, beyond_far_edge));
+        CHECK_NEAR(beyond_far_edge[0], 0.03f, 0.0001f);
+        CHECK_NEAR(beyond_far_edge[1], 0.03f, 0.0001f);
+        CHECK_NEAR(beyond_far_edge[2], 0.04f, 0.0001f);
+        destroy_backend(backend);
+    }
+    m3_material_destroy(material);
+    m3_mesh_destroy(mesh);
+}
+
+TEST(software_render_side_clip_preserves_screen_linear_gouraud_color) {
+    const m3_vec3 positions[3] = {
+        {-2.0f, 0.0f, 0.0f}, {0.5f, -0.8f, 0.0f}, {0.5f, 0.8f, 0.0f}
+    };
+    const float colors[9] = {1.0f, 0.0f, 0.0f, 0.0f, 1.0f, 0.0f, 0.0f, 0.0f, 1.0f};
+    m3_mesh* mesh = make_colored_triangle_mesh(positions, colors);
+    m3_material* material = m3_material_create(M3_VEC3(1.0f, 1.0f, 1.0f), M3_SHADING_GOURAUD);
+    CHECK(mesh != NULL && material != NULL);
+    if (!mesh || !material) {
+        m3_mesh_destroy(mesh);
+        m3_material_destroy(material);
+        return;
+    }
+    software_test_draw item = {mesh, material};
+    m3_software* backend = render_test_draws(&item, 1, m3_mat4_identity());
+    CHECK(backend != NULL);
+    if (backend) {
+        float rgb[3];
+        CHECK(m3_software_get_pixel(backend, 48, 48, rgb));
+        /* Screen-space barycentrics of this sample in the unclipped original
+           triangle are approximately (0.1958, 0.4086, 0.3956). */
+        CHECK_NEAR(rgb[0], 0.1958f, 0.003f);
+        CHECK_NEAR(rgb[1], 0.4086f, 0.003f);
+        CHECK_NEAR(rgb[2], 0.3956f, 0.003f);
+        destroy_backend(backend);
+    }
+    m3_material_destroy(material);
+    m3_mesh_destroy(mesh);
+}
+
+TEST(software_render_side_clip_preserves_uv_interpolation) {
+    const m3_vec3 positions[3] = {
+        {-2.0f, 0.0f, 0.0f}, {0.5f, -0.8f, 0.0f}, {0.5f, 0.8f, 0.0f}
+    };
+    const float uvs[6] = {0.0f, 0.5f, 1.0f, 0.5f, 1.0f, 0.5f};
+    const uint8_t texels[6] = {255, 0, 0, 0, 255, 0};
+    m3_texture* texture = m3_texture_create(&(m3_texture_desc){
+        .pixels = texels, .width = 2, .height = 1, .format = M3_TEXTURE_RGB8
+    });
+    m3_mesh* mesh = make_textured_triangle_mesh(positions, uvs);
+    m3_material* material = m3_material_create(M3_VEC3(1.0f, 1.0f, 1.0f), M3_SHADING_FLAT);
+    CHECK(texture != NULL && mesh != NULL && material != NULL);
+    if (!texture || !mesh || !material) {
+        m3_texture_destroy(texture);
+        m3_mesh_destroy(mesh);
+        m3_material_destroy(material);
+        return;
+    }
+    m3_texture_set_wrap(texture, M3_TEXTURE_WRAP_CLAMP);
+    m3_material_set_texture(material, texture);
+    software_test_draw item = {mesh, material};
+    m3_software* backend = render_test_draws(&item, 1, m3_mat4_identity());
+    CHECK(backend != NULL);
+    if (backend) {
+        float rgb[3];
+        /* At x=12 the original affine UV is just above 0.5; nearest sampling
+           must therefore select the green texel after the left-side clip. */
+        CHECK(m3_software_get_pixel(backend, 12, 48, rgb));
+        CHECK(rgb[1] > 0.9f && rgb[0] < 0.1f);
+        destroy_backend(backend);
+    }
+    m3_material_destroy(material);
+    m3_mesh_destroy(mesh);
+    m3_texture_destroy(texture);
+}
+
+TEST(software_render_clipped_geometry_depth_is_draw_order_independent) {
+    const m3_vec3 far_positions[3] = {
+        {-0.8f, -0.8f, 0.8f}, {0.8f, -0.8f, 0.8f}, {0.0f, 0.8f, 1.5f}
+    };
+    const m3_vec3 near_positions[3] = {
+        {-0.8f, -0.8f, 0.2f}, {0.8f, -0.8f, 0.2f}, {0.0f, 0.8f, 0.2f}
+    };
+    m3_mesh* far_mesh = make_triangle_mesh(far_positions);
+    m3_mesh* near_mesh = make_triangle_mesh(near_positions);
+    m3_material* far_material = m3_material_create(M3_VEC3(0.0f, 0.0f, 1.0f), M3_SHADING_FLAT);
+    m3_material* near_material = m3_material_create(M3_VEC3(1.0f, 0.0f, 0.0f), M3_SHADING_FLAT);
+    CHECK(far_mesh != NULL && near_mesh != NULL && far_material != NULL && near_material != NULL);
+    if (!far_mesh || !near_mesh || !far_material || !near_material) {
+        m3_mesh_destroy(far_mesh);
+        m3_mesh_destroy(near_mesh);
+        m3_material_destroy(far_material);
+        m3_material_destroy(near_material);
+        return;
+    }
+    const software_test_draw far_then_near[2] = {{far_mesh, far_material}, {near_mesh, near_material}};
+    const software_test_draw near_then_far[2] = {{near_mesh, near_material}, {far_mesh, far_material}};
+    m3_software* a = render_test_draws(far_then_near, 2, m3_mat4_identity());
+    m3_software* b = render_test_draws(near_then_far, 2, m3_mat4_identity());
+    CHECK(a != NULL && b != NULL);
+    if (a && b) {
+        float a_rgb[3], b_rgb[3], clipped_out[3];
+        CHECK(m3_software_get_pixel(a, 48, 70, a_rgb));
+        CHECK(m3_software_get_pixel(b, 48, 70, b_rgb));
+        CHECK(a_rgb[0] > 0.9f && a_rgb[2] < 0.1f);
+        CHECK(b_rgb[0] > 0.9f && b_rgb[2] < 0.1f);
+        CHECK(m3_software_get_pixel(a, 48, 20, clipped_out));
+        CHECK(clipped_out[0] > 0.9f && clipped_out[2] < 0.1f);
+    }
+    destroy_backend(a);
+    destroy_backend(b);
+    m3_material_destroy(far_material);
+    m3_material_destroy(near_material);
+    m3_mesh_destroy(far_mesh);
+    m3_mesh_destroy(near_mesh);
+}
+
 TEST(software_render_depth_test_overlapping_triangles) {
     const float ndc_xy[3][2] = {{-0.5f, -0.5f}, {0.5f, -0.5f}, {0.0f, 0.5f}};
     const float near_depths[3] = {1.0f, 1.0f, 1.0f};
@@ -578,5 +806,12 @@ TEST_MAIN(RUN(software_render_cube_draws), RUN(software_render_rotation_changes_
           RUN(software_render_near_clip_preserves_screen_linear_gouraud_color),
           RUN(software_render_near_plane_rejects_fully_outside_triangle),
           RUN(software_render_near_clip_interpolates_texture_coordinates),
+          RUN(software_render_homogeneous_side_plane_clipping),
+          RUN(software_render_homogeneous_rejects_all_six_outside_planes),
+          RUN(software_render_homogeneous_clip_handles_multi_plane_polygon),
+          RUN(software_render_far_plane_clips_crossing_triangle),
+          RUN(software_render_side_clip_preserves_screen_linear_gouraud_color),
+          RUN(software_render_side_clip_preserves_uv_interpolation),
+          RUN(software_render_clipped_geometry_depth_is_draw_order_independent),
           RUN(software_render_depth_test_overlapping_triangles),
           RUN(software_render_perspective_depth_is_screen_linear));
