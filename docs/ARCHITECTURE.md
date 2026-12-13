@@ -37,7 +37,8 @@ OpenGL/Vulkan/WebGPU) implements that one contract.
 | Geometry | `m3_geometry.h/.c` | `m3_mesh` (positions/indices/normals/colors/UVs), `m3_mesh_cube`, `m3_mesh_sphere`, `m3_mesh_plane` |
 | Texture | `m3_texture.h/.c` | Copied RGB8/RGBA8 storage, filtering/wrapping, CPU sampler |
 | Material | `m3_material.h/.c` | Diffuse color, borrowed texture + `M3_SHADING_FLAT` / `M3_SHADING_GOURAUD` |
-| Lighting | `m3_light.h/.c` | Ambient + up to 4 directional lights |
+| Lighting | `m3_light.h/.c` | Ambient + up to 4 directional and 8 attenuated point lights |
+| Skybox | `m3_skybox.h/.c` | Solid, gradient, or borrowed-texture cubemap environment with rotation |
 | Camera | `m3_camera.h/.c` | Perspective camera; `m3_camera_view`, `m3_camera_proj`, `m3_camera_view_proj`, `m3_camera_look_at` |
 | Renderer contract | `m3_renderer.h/.c` | Capabilities + vtable + no-op wrappers — the ONLY core↔backend coupling |
 | Frame | `m3_frame.h/.c` | `m3_frame` (view/proj/lights/draws) built by `m3_frame_build` |
