@@ -108,18 +108,24 @@ static void sw_geometry_destroy(sw_geometry* g) {
 /* Shading                                                             */
 /* ------------------------------------------------------------------ */
 
-/* Per-vertex / per-face lighting contribution: ambient + directional. */
-static void sw_light_rgb(const m3_lighting* lights, m3_vec3 n, float* out) {
-    float r = lights->ambient.x, g = lights->ambient.y, b = lights->ambient.z;
-    for (size_t i = 0; i < lights->directional_count && i < M3_MAX_DIRECTIONAL_LIGHTS; i++) {
-        float ndl = m3_vec3_dot(n, lights->directional[i].direction);
-        if (ndl > 0.0f) {
-            r += ndl * lights->directional[i].color.x;
-            g += ndl * lights->directional[i].color.y;
-            b += ndl * lights->directional[i].color.z;
-        }
+/* Diffuse illumination at a world-space position; loops have fixed bounded caps. */
+static void sw_light_rgb(const m3_lighting* lights, m3_vec3 n, m3_vec3 position, float* out) {
+    float r=lights->ambient.x,g=lights->ambient.y,b=lights->ambient.z;
+    size_t nd=lights->directional_count<M3_MAX_DIRECTIONAL_LIGHTS?lights->directional_count:M3_MAX_DIRECTIONAL_LIGHTS;
+    for(size_t i=0;i<nd;i++) {
+        float ndl=m3_vec3_dot(n,lights->directional[i].direction);
+        if(ndl>0){r+=ndl*lights->directional[i].color.x;g+=ndl*lights->directional[i].color.y;b+=ndl*lights->directional[i].color.z;}
     }
-    out[0] = r; out[1] = g; out[2] = b;
+    size_t np=lights->point_count<M3_MAX_POINT_LIGHTS?lights->point_count:M3_MAX_POINT_LIGHTS;
+    for(size_t i=0;i<np;i++) {
+        const m3_point_light* p=&lights->point[i]; m3_vec3 delta=m3_vec3_sub(p->position,position); float d=m3_vec3_len(delta);
+        m3_vec3 l; if(!m3_vec3_normalize(delta,&l)) continue;
+        float ndl=m3_vec3_dot(n,l); if(ndl<=0) continue;
+        float den=p->constant_attenuation+p->linear_attenuation*d+p->quadratic_attenuation*d*d;
+        if(den<=1e-20f || !isfinite(den)) continue;
+        float k=ndl/den; r+=k*p->color.x;g+=k*p->color.y;b+=k*p->color.z;
+    }
+    out[0]=r;out[1]=g;out[2]=b;
 }
 
 /* Clamp to [0,1]. */
@@ -132,13 +138,26 @@ static inline float sw_clamp01(float x) { return x < 0.0f ? 0.0f : (x > 1.0f ? 1
 static void sw_begin_frame(void* backend_ptr, const m3_frame* frame) {
     m3_software* backend = (m3_software*)backend_ptr;
     if (!backend || !backend->buffer) return;
-    (void)frame;
     int n = backend->width * backend->height;
     for (int i = 0; i < n; i++) {
-        backend->buffer[i * 3 + 0] = backend->clear_r;
-        backend->buffer[i * 3 + 1] = backend->clear_g;
-        backend->buffer[i * 3 + 2] = backend->clear_b;
-        backend->zbuffer[i] = 2.0f; /* farther than any ndc depth -> empty */
+        backend->buffer[i*3]=backend->clear_r; backend->buffer[i*3+1]=backend->clear_g;
+        backend->buffer[i*3+2]=backend->clear_b; backend->zbuffer[i]=2.0f;
+    }
+    /* Sky is a color-buffer background only: it never writes depth. */
+    if(frame && frame->skybox && backend->width>0 && backend->height>0) {
+        m3_mat4 inv_view; float px=frame->proj.m[0], py=frame->proj.m[5];
+        if(m3_mat4_inverse(frame->view,&inv_view) && isfinite(px)&&isfinite(py)&&fabsf(px)>1e-12f&&fabsf(py)>1e-12f) {
+            for(int y=0;y<backend->height;y++) for(int x=0;x<backend->width;x++) {
+                float nx=2.0f*((float)x+0.5f)/(float)backend->width-1.0f;
+                float ny=1.0f-2.0f*((float)y+0.5f)/(float)backend->height;
+                m3_vec3 ray; if(!m3_vec3_normalize(M3_VEC3(nx/px,ny/py,-1.0f),&ray)) ray=M3_VEC3(0,0,-1);
+                m3_vec3 world=m3_mat4_transform_direction(inv_view,ray); float rgb[3];
+                if(m3_skybox_sample(frame->skybox,world,rgb)) {
+                    int i=(y*backend->width+x)*3;
+                    backend->buffer[i]=sw_clamp01(rgb[0]);backend->buffer[i+1]=sw_clamp01(rgb[1]);backend->buffer[i+2]=sw_clamp01(rgb[2]);
+                }
+            }
+        }
     }
 }
 
@@ -402,6 +421,7 @@ static void sw_submit(void* backend_ptr, const m3_frame* frame, const m3_draw_it
     const m3_material* material = draw->material;
     if (!material) return;
     m3_vec3 diffuse = m3_material_diffuse(material);
+    m3_vec3 emissive = m3_material_emissive(material);
     const m3_texture* texture = geometry->uvs ? m3_material_texture(material) : NULL;
 
     /* composite = proj * view * model */
@@ -454,12 +474,16 @@ static void sw_submit(void* backend_ptr, const m3_frame* frame, const m3_draw_it
             m3_vec3 world_normal = m3_mat4_transform_direction(normal_mat, local_normal);
             m3_vec3 n;
             if (!m3_vec3_normalize(world_normal, &n)) n = M3_VEC3(0.0f, 1.0f, 0.0f);
+            m3_vec3 centroid=M3_VEC3((local_pos[0].x+local_pos[1].x+local_pos[2].x)/3.0f,
+                                     (local_pos[0].y+local_pos[1].y+local_pos[2].y)/3.0f,
+                                     (local_pos[0].z+local_pos[1].z+local_pos[2].z)/3.0f);
+            m3_vec3 world_pos=m3_mat4_transform_point(draw->model,centroid);
             float intensity[3];
-            sw_light_rgb(&frame->lights, n, intensity);
-            for (int k = 0; k < 3; k++) {
-                triangle[k].color[0] = diffuse.x * intensity[0];
-                triangle[k].color[1] = diffuse.y * intensity[1];
-                triangle[k].color[2] = diffuse.z * intensity[2];
+            sw_light_rgb(&frame->lights,n,world_pos,intensity);
+            for(int k=0;k<3;k++) {
+                triangle[k].color[0]=diffuse.x*intensity[0]+emissive.x;
+                triangle[k].color[1]=diffuse.y*intensity[1]+emissive.y;
+                triangle[k].color[2]=diffuse.z*intensity[2]+emissive.z;
             }
         } else {
             for (int k = 0; k < 3; k++) {
@@ -478,17 +502,18 @@ static void sw_submit(void* backend_ptr, const m3_frame* frame, const m3_draw_it
                 m3_vec3 world_normal = m3_mat4_transform_direction(normal_mat, local_normal);
                 m3_vec3 n;
                 if (!m3_vec3_normalize(world_normal, &n)) n = M3_VEC3(0.0f, 1.0f, 0.0f);
+                m3_vec3 world_pos=m3_mat4_transform_point(draw->model,geometry->positions[index]);
                 float intensity[3];
-                sw_light_rgb(&frame->lights, n, intensity);
+                sw_light_rgb(&frame->lights,n,world_pos,intensity);
                 float vertex_color[3] = {1.0f, 1.0f, 1.0f};
                 if (geometry->colors) {
                     vertex_color[0] = geometry->colors[(size_t)index * 3];
                     vertex_color[1] = geometry->colors[(size_t)index * 3 + 1];
                     vertex_color[2] = geometry->colors[(size_t)index * 3 + 2];
                 }
-                triangle[k].color[0] = diffuse.x * intensity[0] * vertex_color[0];
-                triangle[k].color[1] = diffuse.y * intensity[1] * vertex_color[1];
-                triangle[k].color[2] = diffuse.z * intensity[2] * vertex_color[2];
+                triangle[k].color[0] = diffuse.x * intensity[0] * vertex_color[0] + emissive.x;
+                triangle[k].color[1] = diffuse.y * intensity[1] * vertex_color[1] + emissive.y;
+                triangle[k].color[2] = diffuse.z * intensity[2] * vertex_color[2] + emissive.z;
             }
         }
 
