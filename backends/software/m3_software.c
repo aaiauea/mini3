@@ -12,6 +12,7 @@
  *   - fixed coordinate space: clip -> ndc -> screen (OpenGL-style, ndc z in [-1,1])
  */
 #include "m3_software.h"
+#include "mini3/m3_viewport.h"
 #include <stdlib.h>
 #include <string.h>
 #include <math.h>
@@ -30,6 +31,7 @@ typedef struct {
     m3_vec3* normals;     /* local space, or NULL if none */
     float* colors;        /* 3 per vertex, or NULL if none */
     float* uvs;
+    float* alphas;        /* 1 per vertex, or NULL if none */
     uint32_t* indices;
 } sw_geometry;
 
@@ -47,6 +49,8 @@ struct m3_software {
     float clear_r, clear_g, clear_b;
     float* buffer;       /* 3 floats per pixel */
     float* zbuffer;      /* 1 float per pixel; inf = empty */
+    float (*clips)[4];   /* reusable clip-space transform storage */
+    size_t clips_capacity;
 };
 
 /* ------------------------------------------------------------------ */
@@ -67,7 +71,8 @@ static sw_geometry* sw_geometry_create(const m3_mesh* mesh) {
     g->normals = NULL;
     g->colors = NULL;
     g->uvs = NULL;
-    if (!g->positions || !g->indices) { free(g->positions); free(g->indices); free(g->normals); free(g->colors); free(g); return NULL; }
+    g->alphas = NULL;
+    if (!g->positions || !g->indices) { free(g->positions); free(g->indices); free(g->normals); free(g->colors); free(g->uvs); free(g->alphas); free(g); return NULL; }
     memcpy(g->positions, m3_mesh_positions(mesh), sizeof(m3_vec3) * vc);
     memcpy(g->indices, m3_mesh_indices(mesh), sizeof(uint32_t) * ic);
     const m3_vec3* normals = m3_mesh_normals(mesh);
@@ -91,6 +96,15 @@ static sw_geometry* sw_geometry_create(const m3_mesh* mesh) {
         }
         memcpy(g->uvs, uvs, sizeof(float) * 2 * vc);
     }
+    const float* alphas = m3_mesh_alphas(mesh);
+    if (alphas) {
+        g->alphas = malloc(sizeof(float) * vc);
+        if (!g->alphas) {
+            free(g->positions); free(g->normals); free(g->colors); free(g->uvs);
+            free(g->indices); free(g); return NULL;
+        }
+        memcpy(g->alphas, alphas, sizeof(float) * vc);
+    }
     return g;
 }
 
@@ -100,6 +114,7 @@ static void sw_geometry_destroy(sw_geometry* g) {
     free(g->normals);
     free(g->colors);
     free(g->uvs);
+    free(g->alphas);
     free(g->indices);
     free(g);
 }
@@ -108,13 +123,45 @@ static void sw_geometry_destroy(sw_geometry* g) {
 /* Shading                                                             */
 /* ------------------------------------------------------------------ */
 
-/* Diffuse illumination at a world-space position; loops have fixed bounded caps. */
-static void sw_light_rgb(const m3_lighting* lights, m3_vec3 n, m3_vec3 position, float* out) {
+/* Blinn-Phong highlight for one light. `l` is the unit vector from the
+ * surface toward the light, `view` the unit vector from the surface toward
+ * the camera, `attenuation` the light's distance falloff (1 for directional
+ * lights). Half vector H = normalize(L + V); highlight = pow(max(N.H, 0),
+ * shininess) * strength * light color * attenuation. A zero strength disables
+ * specular entirely, preserving the historical diffuse-only output. */
+static void sw_specular_add(m3_vec3 n, m3_vec3 l, m3_vec3 view, float shininess,
+                            float strength, m3_vec3 light_color, float attenuation,
+                            m3_vec3 spec_color, float* spec) {
+    if (!(strength > 0.0f)) return;
+    m3_vec3 half;
+    if (!m3_vec3_normalize(m3_vec3_add(l, view), &half)) return;
+    float ndh = m3_vec3_dot(n, half);
+    if (ndh <= 0.0f) return;
+    float base = ndh >= 1.0f ? 1.0f : ndh;
+    float k = powf(base, shininess) * strength * attenuation;
+    if (!isfinite(k)) return;
+    spec[0] += k * light_color.x * spec_color.x;
+    spec[1] += k * light_color.y * spec_color.y;
+    spec[2] += k * light_color.z * spec_color.z;
+}
+
+/* Illumination at a world-space position; loops have fixed bounded caps.
+ * out_diffuse receives ambient + Lambert diffuse; out_specular receives the
+ * additive Blinn-Phong highlights (all zero when strength is 0). */
+static void sw_light_rgb(const m3_lighting* lights, m3_vec3 n, m3_vec3 position,
+                         m3_vec3 view, m3_vec3 spec_color, float spec_strength,
+                         float shininess, float* out_diffuse, float* out_specular) {
     float r=lights->ambient.x,g=lights->ambient.y,b=lights->ambient.z;
+    float sr=0.0f, sg=0.0f, sb=0.0f;
     size_t nd=lights->directional_count<M3_MAX_DIRECTIONAL_LIGHTS?lights->directional_count:M3_MAX_DIRECTIONAL_LIGHTS;
     for(size_t i=0;i<nd;i++) {
-        float ndl=m3_vec3_dot(n,lights->directional[i].direction);
-        if(ndl>0){r+=ndl*lights->directional[i].color.x;g+=ndl*lights->directional[i].color.y;b+=ndl*lights->directional[i].color.z;}
+        const m3_vec3 d=lights->directional[i].direction;
+        const m3_vec3 c=lights->directional[i].color;
+        float ndl=m3_vec3_dot(n,d);
+        if(ndl>0){r+=ndl*c.x;g+=ndl*c.y;b+=ndl*c.z;}
+        float spec[3]={0,0,0};
+        sw_specular_add(n,d,view,shininess,ndl>0?spec_strength:0.0f,c,1.0f,spec_color,spec);
+        sr+=spec[0];sg+=spec[1];sb+=spec[2];
     }
     size_t np=lights->point_count<M3_MAX_POINT_LIGHTS?lights->point_count:M3_MAX_POINT_LIGHTS;
     for(size_t i=0;i<np;i++) {
@@ -123,9 +170,14 @@ static void sw_light_rgb(const m3_lighting* lights, m3_vec3 n, m3_vec3 position,
         float ndl=m3_vec3_dot(n,l); if(ndl<=0) continue;
         float den=p->constant_attenuation+p->linear_attenuation*d+p->quadratic_attenuation*d*d;
         if(den<=1e-20f || !isfinite(den)) continue;
-        float k=ndl/den; r+=k*p->color.x;g+=k*p->color.y;b+=k*p->color.z;
+        float atten=1.0f/den;
+        float k=ndl*atten; r+=k*p->color.x;g+=k*p->color.y;b+=k*p->color.z;
+        float spec[3]={0,0,0};
+        sw_specular_add(n,l,view,shininess,spec_strength,p->color,atten,spec_color,spec);
+        sr+=spec[0];sg+=spec[1];sb+=spec[2];
     }
-    out[0]=r;out[1]=g;out[2]=b;
+    out_diffuse[0]=r;out_diffuse[1]=g;out_diffuse[2]=b;
+    out_specular[0]=sr;out_specular[1]=sg;out_specular[2]=sb;
 }
 
 /* Clamp to [0,1]. */
@@ -147,14 +199,26 @@ static void sw_begin_frame(void* backend_ptr, const m3_frame* frame) {
     if(frame && frame->skybox && backend->width>0 && backend->height>0) {
         m3_mat4 inv_view; float px=frame->proj.m[0], py=frame->proj.m[5];
         if(m3_mat4_inverse(frame->view,&inv_view) && isfinite(px)&&isfinite(py)&&fabsf(px)>1e-12f&&fabsf(py)>1e-12f) {
-            for(int y=0;y<backend->height;y++) for(int x=0;x<backend->width;x++) {
-                float nx=2.0f*((float)x+0.5f)/(float)backend->width-1.0f;
-                float ny=1.0f-2.0f*((float)y+0.5f)/(float)backend->height;
-                m3_vec3 ray; if(!m3_vec3_normalize(M3_VEC3(nx/px,ny/py,-1.0f),&ray)) ray=M3_VEC3(0,0,-1);
-                m3_vec3 world=m3_mat4_transform_direction(inv_view,ray); float rgb[3];
-                if(m3_skybox_sample(frame->skybox,world,rgb)) {
-                    int i=(y*backend->width+x)*3;
-                    backend->buffer[i]=sw_clamp01(rgb[0]);backend->buffer[i+1]=sw_clamp01(rgb[1]);backend->buffer[i+2]=sw_clamp01(rgb[2]);
+            m3_skybox_desc description;
+            float solid[3];
+            int use_solid = m3_skybox_describe(frame->skybox,&description) &&
+                            description.kind==M3_SKYBOX_SOLID &&
+                            m3_skybox_sample(frame->skybox,M3_VEC3(0,0,-1),solid);
+            if(use_solid) {
+                float r=sw_clamp01(solid[0]),g=sw_clamp01(solid[1]),b=sw_clamp01(solid[2]);
+                for(int i=0;i<n;i++) {
+                    backend->buffer[i*3]=r;backend->buffer[i*3+1]=g;backend->buffer[i*3+2]=b;
+                }
+            } else {
+                for(int y=0;y<backend->height;y++) for(int x=0;x<backend->width;x++) {
+                    float nx=2.0f*((float)x+0.5f)/(float)backend->width-1.0f;
+                    float ny=1.0f-2.0f*((float)y+0.5f)/(float)backend->height;
+                    m3_vec3 ray; if(!m3_vec3_normalize(M3_VEC3(nx/px,ny/py,-1.0f),&ray)) ray=M3_VEC3(0,0,-1);
+                    m3_vec3 world=m3_mat4_transform_direction(inv_view,ray); float rgb[3];
+                    if(m3_skybox_sample(frame->skybox,world,rgb)) {
+                        int i=(y*backend->width+x)*3;
+                        backend->buffer[i]=sw_clamp01(rgb[0]);backend->buffer[i+1]=sw_clamp01(rgb[1]);backend->buffer[i+2]=sw_clamp01(rgb[2]);
+                    }
                 }
             }
         }
@@ -174,12 +238,14 @@ typedef struct {
     float clip[4];
     float color[3];
     float uv[2];
+    float alpha;
 } sw_vertex;
 
 static int sw_vertex_is_finite(const sw_vertex* vertex) {
     for (int i = 0; i < 4; i++) if (!isfinite(vertex->clip[i])) return 0;
     for (int i = 0; i < 3; i++) if (!isfinite(vertex->color[i])) return 0;
     for (int i = 0; i < 2; i++) if (!isfinite(vertex->uv[i])) return 0;
+    if (!isfinite(vertex->alpha)) return 0;
     return 1;
 }
 
@@ -187,6 +253,7 @@ static int sw_same_vertex(const sw_vertex* a, const sw_vertex* b) {
     for (int i = 0; i < 4; i++) if (a->clip[i] != b->clip[i]) return 0;
     for (int i = 0; i < 3; i++) if (a->color[i] != b->color[i]) return 0;
     for (int i = 0; i < 2; i++) if (a->uv[i] != b->uv[i]) return 0;
+    if (a->alpha != b->alpha) return 0;
     return 1;
 }
 
@@ -214,6 +281,7 @@ static int sw_interpolate_vertex(const sw_vertex* a, const sw_vertex* b, double 
     if (!isfinite(screen_t)) return 0;
     for (int i = 0; i < 3; i++)
         out->color[i] = (float)((1.0 - screen_t) * (double)a->color[i] + screen_t * (double)b->color[i]);
+    out->alpha = (float)((1.0 - screen_t) * (double)a->alpha + screen_t * (double)b->alpha);
     for (int i = 0; i < 2; i++)
         out->uv[i] = (float)((1.0 - clip_t) * (double)a->uv[i] + clip_t * (double)b->uv[i]);
     return sw_vertex_is_finite(out);
@@ -322,7 +390,8 @@ static size_t sw_clip_triangle(const sw_vertex triangle[3],
 }
 
 static void sw_rasterize_triangle(m3_software* backend, int width, int height,
-                                  const m3_texture* texture, const sw_vertex triangle[3]) {
+                                  const m3_texture* texture, m3_blend_mode blend_mode,
+                                  float opacity, const sw_vertex triangle[3]) {
     float inv_w[3], ndc_x[3], ndc_y[3], ndc_z[3], sx[3], sy[3];
     for (int i = 0; i < 3; i++) {
         if (!sw_vertex_is_finite(&triangle[i]) || !(triangle[i].clip[3] > 0.0f)) return;
@@ -351,24 +420,27 @@ static void sw_rasterize_triangle(m3_software* backend, int width, int height,
     int maxy = (int)ceilf(fminf(max_screen_y, (float)(height - 1)));
     if (minx > maxx || miny > maxy) return;
 
-    /* Compute screen-space barycentrics in double precision; the denominator
-       is proportional to squared area and also rejects degenerate triangles. */
+    /* Two edge functions replace the per-pixel dot-product solve. They are
+       initialized at the first pixel and updated by additions across the
+       scanline and between rows. The squared area retains the legacy
+       degeneracy threshold. */
     double v0x = (double)sx[1] - sx[0], v0y = (double)sy[1] - sy[0];
     double v1x = (double)sx[2] - sx[0], v1y = (double)sy[2] - sy[0];
-    double dot00 = v0x * v0x + v0y * v0y;
-    double dot01 = v0x * v1x + v0y * v1y;
-    double dot11 = v1x * v1x + v1y * v1y;
-    double denominator = dot00 * dot11 - dot01 * dot01;
+    double area = v0x * v1y - v0y * v1x;
+    double denominator = area * area;
     if (!isfinite(denominator) || fabs(denominator) < 1e-12) return;
+    double edge0_row = v1x * ((double)miny + 0.5 - sy[0]) -
+                       v1y * ((double)minx + 0.5 - sx[0]);
+    double edge1_row = v0x * ((double)miny + 0.5 - sy[0]) -
+                       v0y * ((double)minx + 0.5 - sx[0]);
 
-    for (int y = miny; y <= maxy; y++) {
-        for (int x = minx; x <= maxx; x++) {
-            double px = (double)x + 0.5, py = (double)y + 0.5;
-            double v2x = px - sx[0], v2y = py - sy[0];
-            double dot02 = v0x * v2x + v0y * v2y;
-            double dot12 = v1x * v2x + v1y * v2y;
-            double lw1 = (dot11 * dot02 - dot01 * dot12) / denominator;
-            double lw2 = (dot00 * dot12 - dot01 * dot02) / denominator;
+    for (int y = miny; y <= maxy;
+         ++y, edge0_row += v1x, edge1_row += v0x) {
+        double edge0 = edge0_row, edge1 = edge1_row;
+        for (int x = minx; x <= maxx;
+             ++x, edge0 -= v1y, edge1 -= v0y) {
+            double lw1 = -edge0 / area;
+            double lw2 = edge1 / area;
             double lw0 = 1.0 - lw1 - lw2;
             if (!isfinite(lw0) || !isfinite(lw1) || !isfinite(lw2) ||
                 lw0 < -0.001 || lw1 < -0.001 || lw2 < -0.001) continue;
@@ -376,12 +448,13 @@ static void sw_rasterize_triangle(m3_software* backend, int width, int height,
             float cr = (float)(triangle[0].color[0] * lw0 + triangle[1].color[0] * lw1 + triangle[2].color[0] * lw2);
             float cg = (float)(triangle[0].color[1] * lw0 + triangle[1].color[1] * lw1 + triangle[2].color[1] * lw2);
             float cb = (float)(triangle[0].color[2] * lw0 + triangle[1].color[2] * lw1 + triangle[2].color[2] * lw2);
+            float ca = (float)(triangle[0].alpha * lw0 + triangle[1].alpha * lw1 + triangle[2].alpha * lw2) * opacity;
 
             /* NDC z is already divided by clip w. Unlike ordinary varyings,
                projected depth is affine in screen space and must not be
                perspective-corrected a second time. */
             float depth = (float)(lw0 * ndc_z[0] + lw1 * ndc_z[1] + lw2 * ndc_z[2]);
-            if (!isfinite(cr) || !isfinite(cg) || !isfinite(cb) || !isfinite(depth)) continue;
+            if (!isfinite(cr) || !isfinite(cg) || !isfinite(cb) || !isfinite(ca) || !isfinite(depth)) continue;
 
             int pixel_idx = y * width + x;
             if (depth < backend->zbuffer[pixel_idx]) {
@@ -400,15 +473,42 @@ static void sw_rasterize_triangle(m3_software* backend, int width, int height,
                     float rgba[4];
                     m3_texture_sample(texture, u, v, rgba);
                     cr *= rgba[0]; cg *= rgba[1]; cb *= rgba[2];
+                    if (blend_mode == M3_BLEND_ALPHA) ca *= rgba[3];
                 }
-                if (!isfinite(cr) || !isfinite(cg) || !isfinite(cb)) continue;
-                backend->zbuffer[pixel_idx] = depth;
-                backend->buffer[pixel_idx * 3 + 0] = sw_clamp01(cr);
-                backend->buffer[pixel_idx * 3 + 1] = sw_clamp01(cg);
-                backend->buffer[pixel_idx * 3 + 2] = sw_clamp01(cb);
+                if (!isfinite(cr) || !isfinite(cg) || !isfinite(cb) || !isfinite(ca)) continue;
+                cr = sw_clamp01(cr); cg = sw_clamp01(cg); cb = sw_clamp01(cb);
+                if (blend_mode == M3_BLEND_ALPHA) {
+                    /* Transparent draws test depth but never write it, so
+                     * overlapping decals/particles stack in submission order
+                     * instead of occluding each other. Decal depth bias is
+                     * baked into their world geometry. */
+                    float a = ca < 0.0f ? 0.0f : (ca > 1.0f ? 1.0f : ca);
+                    if (a <= 0.0f) continue;
+                    float inv = 1.0f - a;
+                    backend->buffer[pixel_idx * 3 + 0] = sw_clamp01(cr * a + backend->buffer[pixel_idx * 3 + 0] * inv);
+                    backend->buffer[pixel_idx * 3 + 1] = sw_clamp01(cg * a + backend->buffer[pixel_idx * 3 + 1] * inv);
+                    backend->buffer[pixel_idx * 3 + 2] = sw_clamp01(cb * a + backend->buffer[pixel_idx * 3 + 2] * inv);
+                } else {
+                    backend->zbuffer[pixel_idx] = depth;
+                    backend->buffer[pixel_idx * 3 + 0] = cr;
+                    backend->buffer[pixel_idx * 3 + 1] = cg;
+                    backend->buffer[pixel_idx * 3 + 2] = cb;
+                }
             }
         }
     }
+}
+
+static float (*sw_clip_storage(m3_software* backend, size_t vertex_count))[4] {
+    if (vertex_count > backend->clips_capacity) {
+        if (vertex_count > SIZE_MAX / sizeof(float[4])) return NULL;
+        float (*clips)[4] = (float (*)[4])realloc(
+            backend->clips, sizeof(float[4]) * vertex_count);
+        if (!clips) return NULL;
+        backend->clips = clips;
+        backend->clips_capacity = vertex_count;
+    }
+    return backend->clips;
 }
 
 static void sw_submit(void* backend_ptr, const m3_frame* frame, const m3_draw_item* draw,
@@ -429,11 +529,20 @@ static void sw_submit(void* backend_ptr, const m3_frame* frame, const m3_draw_it
     m3_mat4 composite = m3_mat4_multiply(frame->proj, view_model);
     m3_mat4 normal_mat = m3_mat4_normal_matrix(draw->model);
 
+    /* Camera world position (translation of inverse(view)) for specular. */
+    m3_vec3 camera_pos = M3_VEC3(0.0f, 0.0f, 0.0f);
+    m3_mat4 inv_view;
+    if (m3_mat4_inverse(frame->view, &inv_view))
+        camera_pos = m3_mat4_translation_of(inv_view);
+    const m3_vec3 spec_color = m3_material_specular(material);
+    const float spec_strength = m3_material_specular_strength(material);
+    const float shininess = m3_material_shininess(material);
+
     int width = backend->width, height = backend->height;
     if (width <= 0 || height <= 0) return;
 
     size_t vertex_count = geometry->vertex_count;
-    float (*clips)[4] = malloc(sizeof(float[4]) * vertex_count);
+    float (*clips)[4] = sw_clip_storage(backend, vertex_count);
     if (!clips) return;
     for (size_t i = 0; i < vertex_count; i++)
         sw_clip_transform(composite, geometry->positions[i], clips[i]);
@@ -450,6 +559,7 @@ static void sw_submit(void* backend_ptr, const m3_frame* frame, const m3_draw_it
         for (int k = 0; k < 3; k++) {
             uint32_t index = indices[k];
             memcpy(triangle[k].clip, clips[index], sizeof(triangle[k].clip));
+            triangle[k].alpha = geometry->alphas ? geometry->alphas[index] : 1.0f;
             if (geometry->uvs) {
                 triangle[k].uv[0] = geometry->uvs[(size_t)index * 2];
                 triangle[k].uv[1] = geometry->uvs[(size_t)index * 2 + 1];
@@ -462,7 +572,20 @@ static void sw_submit(void* backend_ptr, const m3_frame* frame, const m3_draw_it
 
         /* Shade original vertices first. The clipping stage then interpolates
            these varyings at each generated near-plane vertex. */
-        if (shader->mode == M3_SHADING_FLAT) {
+        if (shader->mode == M3_SHADING_UNLIT) {
+            for (int k = 0; k < 3; k++) {
+                uint32_t index = indices[k];
+                float vc[3] = {1.0f, 1.0f, 1.0f};
+                if (geometry->colors) {
+                    vc[0] = geometry->colors[(size_t)index * 3];
+                    vc[1] = geometry->colors[(size_t)index * 3 + 1];
+                    vc[2] = geometry->colors[(size_t)index * 3 + 2];
+                }
+                triangle[k].color[0] = diffuse.x * vc[0] + emissive.x;
+                triangle[k].color[1] = diffuse.y * vc[1] + emissive.y;
+                triangle[k].color[2] = diffuse.z * vc[2] + emissive.z;
+            }
+        } else if (shader->mode == M3_SHADING_FLAT) {
             m3_vec3 local_pos[3] = {
                 geometry->positions[indices[0]],
                 geometry->positions[indices[1]],
@@ -478,12 +601,14 @@ static void sw_submit(void* backend_ptr, const m3_frame* frame, const m3_draw_it
                                      (local_pos[0].y+local_pos[1].y+local_pos[2].y)/3.0f,
                                      (local_pos[0].z+local_pos[1].z+local_pos[2].z)/3.0f);
             m3_vec3 world_pos=m3_mat4_transform_point(draw->model,centroid);
-            float intensity[3];
-            sw_light_rgb(&frame->lights,n,world_pos,intensity);
+            m3_vec3 view_dir;
+            if(!m3_vec3_normalize(m3_vec3_sub(camera_pos,world_pos),&view_dir)) view_dir=M3_VEC3(0,0,1);
+            float intensity[3], specular[3];
+            sw_light_rgb(&frame->lights,n,world_pos,view_dir,spec_color,spec_strength,shininess,intensity,specular);
             for(int k=0;k<3;k++) {
-                triangle[k].color[0]=diffuse.x*intensity[0]+emissive.x;
-                triangle[k].color[1]=diffuse.y*intensity[1]+emissive.y;
-                triangle[k].color[2]=diffuse.z*intensity[2]+emissive.z;
+                triangle[k].color[0]=diffuse.x*intensity[0]+specular[0]+emissive.x;
+                triangle[k].color[1]=diffuse.y*intensity[1]+specular[1]+emissive.y;
+                triangle[k].color[2]=diffuse.z*intensity[2]+specular[2]+emissive.z;
             }
         } else {
             for (int k = 0; k < 3; k++) {
@@ -503,17 +628,19 @@ static void sw_submit(void* backend_ptr, const m3_frame* frame, const m3_draw_it
                 m3_vec3 n;
                 if (!m3_vec3_normalize(world_normal, &n)) n = M3_VEC3(0.0f, 1.0f, 0.0f);
                 m3_vec3 world_pos=m3_mat4_transform_point(draw->model,geometry->positions[index]);
-                float intensity[3];
-                sw_light_rgb(&frame->lights,n,world_pos,intensity);
+                m3_vec3 view_dir;
+                if(!m3_vec3_normalize(m3_vec3_sub(camera_pos,world_pos),&view_dir)) view_dir=M3_VEC3(0,0,1);
+                float intensity[3], specular[3];
+                sw_light_rgb(&frame->lights,n,world_pos,view_dir,spec_color,spec_strength,shininess,intensity,specular);
                 float vertex_color[3] = {1.0f, 1.0f, 1.0f};
                 if (geometry->colors) {
                     vertex_color[0] = geometry->colors[(size_t)index * 3];
                     vertex_color[1] = geometry->colors[(size_t)index * 3 + 1];
                     vertex_color[2] = geometry->colors[(size_t)index * 3 + 2];
                 }
-                triangle[k].color[0] = diffuse.x * intensity[0] * vertex_color[0] + emissive.x;
-                triangle[k].color[1] = diffuse.y * intensity[1] * vertex_color[1] + emissive.y;
-                triangle[k].color[2] = diffuse.z * intensity[2] * vertex_color[2] + emissive.z;
+                triangle[k].color[0] = diffuse.x * intensity[0] * vertex_color[0] + specular[0] + emissive.x;
+                triangle[k].color[1] = diffuse.y * intensity[1] * vertex_color[1] + specular[1] + emissive.y;
+                triangle[k].color[2] = diffuse.z * intensity[2] * vertex_color[2] + specular[2] + emissive.z;
             }
         }
 
@@ -534,10 +661,11 @@ static void sw_submit(void* backend_ptr, const m3_frame* frame, const m3_draw_it
         /* The clipped convex polygon is triangulated as a fan. */
         for (size_t i = 1; i + 1 < polygon_count; i++) {
             sw_vertex clipped_triangle[3] = {polygon[0], polygon[i], polygon[i + 1]};
-            sw_rasterize_triangle(backend, width, height, texture, clipped_triangle);
+            sw_rasterize_triangle(backend, width, height, texture,
+                                  m3_material_blend_mode(material),
+                                  m3_material_opacity(material), clipped_triangle);
         }
     }
-    free(clips);
 }
 
 /* ------------------------------------------------------------------ */
@@ -574,14 +702,21 @@ static void sw_destroy(void* backend_ptr) {
     if (!backend) return;
     free(backend->buffer);
     free(backend->zbuffer);
+    free(backend->clips);
     free(backend);
 }
 
 static bool sw_set_viewport(void* backend_ptr, int32_t x, int32_t y, int32_t w, int32_t h) {
     (void)x; (void)y;
-    if (w <= 0 || h <= 0 || w > 8192 || h > 8192) return false;
     m3_software* backend = (m3_software*)backend_ptr;
     if (!backend) return false;
+    if (w <= 0 || h <= 0 ||
+        w > M3_MAX_VIEWPORT_DIMENSION || h > M3_MAX_VIEWPORT_DIMENSION ||
+        (uint64_t)w * (uint64_t)h > (uint64_t)M3_MAX_VIEWPORT_PIXELS) return false;
+    /* Runtime resize to the same size keeps the existing buffers and
+     * contents: no allocation, no flicker. */
+    if (w == backend->width && h == backend->height && backend->buffer && backend->zbuffer)
+        return true;
     int n = w * h;
     float* buffer = malloc(sizeof(float) * 3 * n);
     float* zbuffer = malloc(sizeof(float) * n);
@@ -592,6 +727,15 @@ static bool sw_set_viewport(void* backend_ptr, int32_t x, int32_t y, int32_t w, 
     backend->zbuffer = zbuffer;
     backend->width = w;
     backend->height = h;
+    /* A viewport is a valid framebuffer even before the first draw. Initialize
+     * it to the same clear color/depth used by sw_begin_frame so an early
+     * readback never exposes uninitialized memory. */
+    for (int i = 0; i < n; ++i) {
+        buffer[i * 3] = backend->clear_r;
+        buffer[i * 3 + 1] = backend->clear_g;
+        buffer[i * 3 + 2] = backend->clear_b;
+        zbuffer[i] = 2.0f;
+    }
     return true;
 }
 
@@ -607,7 +751,7 @@ static void sw_destroy_geometry(void* backend_ptr, void* geometry) {
 
 static void* sw_create_shader(void* backend_ptr, m3_shading_mode mode) {
     (void)backend_ptr;
-    if (mode != M3_SHADING_FLAT && mode != M3_SHADING_GOURAUD) return NULL;
+    if (mode != M3_SHADING_FLAT && mode != M3_SHADING_GOURAUD && mode != M3_SHADING_UNLIT) return NULL;
     sw_shader* shader = malloc(sizeof(sw_shader));
     if (!shader) return NULL;
     shader->mode = mode;
@@ -660,6 +804,27 @@ int m3_software_get_pixel(const m3_software* backend, int x, int y, float rgb[3]
     rgb[0] = backend->buffer[idx * 3 + 0];
     rgb[1] = backend->buffer[idx * 3 + 1];
     rgb[2] = backend->buffer[idx * 3 + 2];
+    return 1;
+}
+
+int m3_software_read_rgba(const m3_software* backend, uint8_t* out_rgba,
+                          int width, int height) {
+    if (!backend || !out_rgba || width <= 0 || height <= 0 ||
+        width != backend->width || height != backend->height || !backend->buffer)
+        return 0;
+    size_t row_bytes = (size_t)width * 4;
+    if ((size_t)height > SIZE_MAX / row_bytes) return 0;
+    for (int y = 0; y < height; ++y) {
+        for (int x = 0; x < width; ++x) {
+            const float* source = backend->buffer +
+                ((size_t)y * (size_t)width + (size_t)x) * 3;
+            uint8_t* pixel = out_rgba + (size_t)y * row_bytes + (size_t)x * 4;
+            pixel[0] = (uint8_t)(sw_clamp01(source[0]) * 255.0f);
+            pixel[1] = (uint8_t)(sw_clamp01(source[1]) * 255.0f);
+            pixel[2] = (uint8_t)(sw_clamp01(source[2]) * 255.0f);
+            pixel[3] = 255;
+        }
+    }
     return 1;
 }
 
